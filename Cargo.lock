@@ -40,6 +40,7 @@ dependencies = [
  "anyhow",
  "clap",
  "globset",
+ "regex-automata",
  "serde",
  "serde_json",
  "toml",

@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::globs::Globs;
 
 /// What a config says, before it is checked. [`Config::new`] takes it.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,25 +54,18 @@ impl Settings {
 const MAX_CONFIG: usize = 64 * 1024;
 /// Patterns and checks in a config.
 const MAX_ENTRIES: usize = 1000;
-/// Paths of one change, in bytes.
-const MAX_CHANGED: usize = 1024 * 1024;
-/// The bytes of the paths times those of the patterns. A pattern like `*a????????` has too many states for a table, and then
-/// each byte of a path costs a step for each byte of the patterns.
-const MAX_STEPS: usize = 500_000_000;
+/// What one plan may cost, in steps of [`Search`](crate::globs::Search).
+const MAX_STEPS: usize = 20_000_000;
 /// How much of a path a reason shows, in characters.
 const MAX_SHOWN: usize = 200;
 
-#[derive(Debug)]
-struct Rule {
-    always: bool,
-    paths: GlobSet,
-    folders: Folders,
-}
-
-impl Rule {
-    fn is_match(&self, path: &str) -> bool {
-        self.paths.is_match(path) || self.folders.have(path)
-    }
+/// What a pattern is for.
+#[derive(Clone, Copy, Debug)]
+enum Use {
+    Full,
+    Nothing,
+    /// The check with this place in the list.
+    Check(usize),
 }
 
 /// Paths from the top of the repository, each with all that is below it.
@@ -89,12 +82,14 @@ impl Folders {
 /// The rules that say which checks a path needs.
 #[derive(Debug)]
 pub struct Config {
-    full: GlobSet,
-    nothing: GlobSet,
+    globs: Globs,
+    /// For each pattern.
+    uses: Vec<Use>,
+    /// For each check that names crates, by its place in the list.
+    folders: Vec<(usize, Folders)>,
     strict: bool,
-    checks: BTreeMap<String, Rule>,
-    /// How many bytes of paths it looks at.
-    most: usize,
+    /// Whether each always runs.
+    checks: BTreeMap<String, bool>,
 }
 
 /// What each check has to do.
@@ -138,19 +133,27 @@ impl Config {
         settings: Settings,
         mut find: impl FnMut(&str, &[String]) -> Result<Vec<PathBuf>, E>,
     ) -> Result<Self, E> {
-        let most = limit(&settings)?;
-        let mut checks = BTreeMap::new();
-        for (name, c) in settings.check {
+        limit(&settings)?;
+        let patterns = |list: &[String], to: Use| list.iter().map(|p| (p.clone(), to)).collect::<Vec<_>>();
+        let mut all = patterns(&settings.full, Use::Full);
+        all.extend(patterns(&settings.nothing, Use::Nothing));
+        let (mut checks, mut folders) = (BTreeMap::new(), Vec::new());
+        for (place, (name, c)) in settings.check.into_iter().enumerate() {
             if c.always == (!c.paths.is_empty() || !c.crates.is_empty()) {
                 return Err(Error(format!("check `{name}`: set either `paths`, `crates` or both, or `always = true`")).into());
             }
-            let folders = if c.crates.is_empty() { Vec::new() } else { find(&name, &c.crates)? };
-            if folders.is_empty() != c.crates.is_empty() {
-                return Err(Error(format!("check `{name}`: no folders for its crates, so it would never run")).into());
+            if !c.crates.is_empty() {
+                let found = find(&name, &c.crates)?;
+                if found.is_empty() {
+                    return Err(Error(format!("check `{name}`: no folders for its crates, so it would never run")).into());
+                }
+                folders.push((place, Folders(found.into_iter().collect())));
             }
-            checks.insert(name, Rule { always: c.always, paths: globs(&c.paths)?, folders: Folders(folders.into_iter().collect()) });
+            all.extend(patterns(&c.paths, Use::Check(place)));
+            checks.insert(name, c.always);
         }
-        Ok(Self { full: globs(&settings.full)?, nothing: globs(&settings.nothing)?, strict: settings.strict, checks, most })
+        let globs = Globs::new(all.iter().map(|(pattern, _)| pattern))?;
+        Ok(Self { globs, uses: all.into_iter().map(|(_, to)| to).collect(), folders, strict: settings.strict, checks })
     }
 
     /// The names of the checks, sorted.
@@ -168,48 +171,59 @@ impl Config {
         Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
     }
 
-    /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that is too long to look at.
+    /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that takes too many steps.
     pub fn covers(&self, path: &str) -> bool {
-        path.len() < self.most && (self.full.is_match(path) || self.known(path))
-    }
-
-    fn known(&self, path: &str) -> bool {
-        self.nothing.is_match(path) || self.checks.values().any(|rule| rule.is_match(path))
+        let matches = self.globs.search(MAX_STEPS).find(path).map(|found| !found.is_empty());
+        matches.is_some_and(|m| m || self.folders.iter().any(|(_, folders)| folders.have(path)))
     }
 
     /// Which checks the change of these paths needs. They are from the top of the repository, with `/`, and both names of a
     /// renamed file are in the list.
     ///
-    /// In doubt everything runs: without any path, for a path that nothing covers, and for paths that are too long together.
-    /// That is 1 MB, and less for a config with more than 500 bytes of patterns and names: 100 kB for one with 5 kB.
+    /// In doubt everything runs: without any path, for a path that nothing covers, and for a change that takes too many steps
+    /// to look at. Each byte of a path takes one for each place in the patterns that it can still be at.
     pub fn plan(&self, changed: &[String]) -> Plan {
-        let mut size = 0_usize;
-        // What forces everything: a path that asks for it, or one no entry knows.
-        let everything = if changed.is_empty() {
-            Some("no changed files found, so everything runs".to_owned())
-        } else if changed.iter().any(|p| {
-            size = size.saturating_add(p.len() + 1);
-            size > self.most
-        }) {
-            Some("the change has too many files to look at each, so everything runs".to_owned())
-        } else if let Some(p) = changed.iter().find(|p| self.full.is_match(p)) {
-            Some(format!("{} needs every check", shown(p)))
-        } else {
-            changed.iter().find(|p| !self.known(p)).map(|p| format!("nothing in the config covers {}, so everything runs", shown(p)))
-        };
-        let decide = |(name, rule): (&String, &Rule)| {
-            let (run, why) = if let Some(why) = &everything {
-                (true, why.clone())
-            } else if rule.always {
-                (true, "always runs".into())
-            } else if let Some(p) = changed.iter().find(|p| rule.is_match(p)) {
-                (true, format!("{} changed", shown(p)))
-            } else {
-                (false, "no changed file needs it".into())
+        if changed.is_empty() {
+            return self.all("no changed files found, so everything runs");
+        }
+        let mut search = self.globs.search(MAX_STEPS);
+        let mut unknown = None;
+        // The first path that needs each check.
+        let mut first = vec![None; self.checks.len()];
+        for path in changed {
+            let Some(found) = search.find(path) else {
+                return self.all("the change takes too long to look at, so everything runs");
+            };
+            let mut known = !found.is_empty();
+            for &pattern in found {
+                match self.uses[pattern] {
+                    Use::Full => return self.all(&format!("{} needs every check", shown(path))),
+                    Use::Nothing => {}
+                    Use::Check(place) => _ = first[place].get_or_insert(path),
+                }
+            }
+            for (place, folders) in &self.folders {
+                if folders.have(path) {
+                    known = true;
+                    first[*place].get_or_insert(path);
+                }
+            }
+            if !known {
+                unknown.get_or_insert(path);
+            }
+        }
+        if let Some(path) = unknown {
+            return self.all(&format!("nothing in the config covers {}, so everything runs", shown(path)));
+        }
+        let decide = |((name, always), first): ((&String, &bool), Option<&String>)| {
+            let (run, why) = match first {
+                _ if *always => (true, "always runs".into()),
+                Some(path) => (true, format!("{} changed", shown(path))),
+                None => (false, "no changed file needs it".into()),
             };
             (name.clone(), Check { run, why })
         };
-        Plan { checks: self.checks.iter().map(decide).collect() }
+        Plan { checks: self.checks.iter().zip(first).map(decide).collect() }
     }
 }
 
@@ -221,8 +235,8 @@ fn shown(path: &str) -> String {
     }
 }
 
-/// Refuses what would take long to compile. Returns how many bytes of paths to look at.
-fn limit(settings: &Settings) -> Result<usize, Error> {
+/// Refuses what would take long to compile.
+fn limit(settings: &Settings) -> Result<(), Error> {
     if settings.check.is_empty() {
         return Err(Error("no checks".into()));
     }
@@ -236,16 +250,7 @@ fn limit(settings: &Settings) -> Result<usize, Error> {
     if size > MAX_CONFIG {
         return Err(Error(format!("the patterns and names have more than {MAX_CONFIG} bytes")));
     }
-    Ok(MAX_CHANGED.min(MAX_STEPS / size.max(1)))
-}
-
-/// `*` stops at `/`; `**` doesn't.
-fn globs(patterns: &[String]) -> Result<GlobSet, Error> {
-    let mut set = GlobSetBuilder::new();
-    for p in patterns {
-        set.add(GlobBuilder::new(p).literal_separator(true).build().map_err(|e| Error(e.to_string()))?);
-    }
-    set.build().map_err(|e| Error(e.to_string()))
+    Ok(())
 }
 
 #[cfg(test)]
