@@ -155,6 +155,12 @@ fn plan_paths(root: &Path, stdin: &str, args: &[&str], output: Option<&Path>) ->
 #[test]
 fn a_list_of_paths_is_judged_like_a_diff() {
     let root = repo("paths");
+    for folder in ["nested", "docs/nested", "docs/new"] {
+        std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+    }
+    git(&root.join("docs/nested"), &["init", "-q"]);
+    // How a linked worktree has it.
+    std::fs::write(root.join("nested/.git"), "gitdir: elsewhere\n").expect("write");
     for (stdin, rust, deny) in [
         ("docs/a.rs\n", false, false),
         ("docs/a.rs\na.rs\n", true, false),
@@ -162,8 +168,8 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         ("docs/é.rs\0a.rs\0", true, false),
         ("docs/\"a\\.rs\0\"a\".rs\0", true, false),
         // A repository inside this one, as `git ls-files --others` names it.
-        ("docs/a/\n", false, false),
-        ("docs/a.rs\nvendor/\n", true, true),
+        ("docs/nested/\n", false, false),
+        ("docs/a.rs\nnested/\n", true, true),
         ("docs/a.rs\0", false, false),
         // In doubt, everything.
         ("", true, true),
@@ -188,6 +194,10 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         "docs/../ci-verdict.toml\n",
         "/ci-verdict.toml\n",
         "docs//a.rs\0",
+        // A folder, as `git status` names a new one. What is in it?
+        "docs/new/\n",
+        "docs/new/\0",
+        "docs/gone/\n",
         "/\n",
         "docs\\a.rs\n",
         "\u{feff}docs/a.rs\n",

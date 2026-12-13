@@ -68,14 +68,14 @@ For files that aren't in a commit yet, give the paths instead of `--base`:
 ```bash
 cd "$(git rev-parse --show-toplevel)" # git ls-files starts its paths here
 {
-  git diff --name-only --no-renames -z HEAD
+  git diff --name-only --no-renames -z HEAD &&
   git ls-files --others --exclude-standard -z # the new files
 } | ci-verdict plan --paths -
 ```
 
 `--paths` takes a file or `-`, one path a line or separated by NUL. Without `-z`, git quotes names with unusual characters,
-and those are refused. So is a path that doesn't start at the top, like `./a.rs`, and a list in which only some names end
-in NUL. An empty list runs everything. With a strict config, a file that is gone from the disk needs no rule, even if it
+and those are refused. So is a path that doesn't start at the top, like `./a.rs`, a folder, and a list in which only some
+names end in NUL. An empty list runs everything. With a strict config, a file that is gone from the disk needs no rule, even if it
 is still staged.
 
 Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
