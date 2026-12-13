@@ -139,16 +139,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let mut merges = merges(&base, &head)?;
             if let Some(file) = prs {
                 let prs: Vec<prs::Pr> = read_json(&file)?;
-                let mut found = false;
-                for merge in &mut merges {
-                    let pr = prs::merged_as(&prs, &merge.sha);
-                    found |= pr.is_some();
-                    merge.notes = match pr {
-                        Some(pr) => logs.iter().map(|log| how_it_passed(pr, &merge.sha, &log.job)).collect::<anyhow::Result<_>>()?,
-                        None => vec!["not the merge of a pull request in the list".to_owned()],
-                    };
-                }
-                ensure!(found, "{}: no pull request in it is in the range, so list more of them", file.display());
+                how_they_passed(&prs, &mut merges, &head, &logs).with_context(|| format!("{}", file.display()))?;
             }
             print!("{}", red::report(&workflow, &base, &merges, &logs)?);
             Ok(ExitCode::SUCCESS)
@@ -230,21 +221,62 @@ fn is_ancestor(base: &str, head: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// How `job` passed on the pull request that was merged as `sha`, or that it didn't.
-fn how_it_passed(pr: &prs::Pr, sha: &str, job: &str) -> anyhow::Result<String> {
-    let number = pr.number;
-    let started = match pr.ran(job) {
-        prs::Ran::No => return Ok(format!("`{job}` didn't run on pull request {number}")),
-        prs::Ran::Ended("") => return Ok(format!("`{job}` hadn't finished on pull request {number}")),
-        prs::Ran::Ended(how) => return Ok(format!("`{job}` didn't pass on pull request {number}: {}", escaped(&how.to_lowercase()))),
-        prs::Ran::Passed(started) => started,
-    };
-    ensure!(prs::is_time(started), "pull request {number}: `{job}` has no start time");
-    // The run had main as it was when GitHub made its merge commit, at the latest when the job started.
-    let out = git(&["rev-list", "--first-parent", &format!("--after={started}"), &format!("{sha}^")])?;
-    ensure!(out.status.success(), "git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let missed: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
-    Ok(prs::passed(job, number, &missed))
+/// Notes on each merge what the failed jobs did on its pull request.
+fn how_they_passed(prs: &[prs::Pr], merges: &mut [red::Commit], head: &str, logs: &[red::Log]) -> anyhow::Result<()> {
+    for log in logs {
+        ensure!(prs::knows(prs, &log.job), "no pull request has a check named `{}`", escaped(&log.job));
+    }
+    ensure!(merges.iter().any(|m| prs::merged_as(prs, &m.sha).is_some()), "no pull request is in the range, so list more of them");
+    let mut oldest: Option<&str> = None;
+    for pr in merges.iter().filter_map(|m| prs::merged_as(prs, &m.sha)) {
+        for (_, ran) in logs.iter().flat_map(|log| pr.ran(&log.job)) {
+            if let prs::Ran::Passed(started) = ran {
+                ensure!(prs::is_time(started), "pull request {}: a check that passed has no start time", pr.number);
+                oldest = Some(oldest.map_or(started, |o| o.min(started)));
+            }
+        }
+    }
+    let main = oldest.map(|time| landed(head, time)).transpose()?.unwrap_or_default();
+    for merge in merges {
+        let Some(pr) = prs::merged_as(prs, &merge.sha) else {
+            merge.notes.push("not the merge of a pull request in the list".to_owned());
+            continue;
+        };
+        for log in logs {
+            let ran = pr.ran(&log.job);
+            if ran.is_empty() {
+                merge.notes.push(format!("pull request {} has no check named `{}`", pr.number, log.job));
+            }
+            let several = ran.len() > 1;
+            for (workflow, ran) in ran {
+                let job = if several { format!("`{}` of {}", log.job, escaped(workflow)) } else { format!("`{}`", log.job) };
+                let what = match ran {
+                    prs::Ran::Ended("") => "hadn't finished".to_owned(),
+                    prs::Ran::Ended(how) => format!("didn't pass ({})", escaped(&how.to_lowercase())),
+                    prs::Ran::Passed(started) => format!("passed {}", prs::age(&prs::missed(prs, &main, &merge.sha, started))),
+                };
+                merge.notes.push(format!("on pull request {}, {job} {what}", pr.number));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commits on main up to `head` that landed after `time`, newest first.
+fn landed(head: &str, time: &str) -> anyhow::Result<Vec<prs::Landed>> {
+    let out = Command::new("git")
+        .args(["log", "--first-parent", "--no-show-signature", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", "--format=%H %cd"])
+        .args([&format!("--after={time}"), "--end-of-options", head])
+        .env("TZ", "UTC")
+        .output()
+        .context("start git")?;
+    ensure!(out.status.success(), "git log: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(sha, time)| prs::Landed { sha: sha.to_owned(), time: time.to_owned() })
+        .collect())
 }
 
 /// The merges after `base` up to `head`, newest first.

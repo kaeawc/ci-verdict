@@ -326,9 +326,11 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
         }
     }
     let first = format!(
-        "\nFirst ask whether a merge broke it at all. Rerun what failed on the last green commit, unless you already did:\n\n\
+        "\nFirst ask whether a merge broke it at all: rerun what failed on the last green commit.\n\n\
          ```bash\n{on_base}```\n\n\
-         If it fails there too, no merge broke it: something outside the repository changed, such as a new advisory.\n"
+         If it fails there too, something outside the repository changed, such as a new advisory, or a merge changed the \
+         workflow, which always comes from main.\n\n\
+         Skip this after you have narrowed the range: its start is then only known to pass what you reran there.\n"
     );
     let mut out = String::from("## Main is red\n\n");
     if let [only] = commits {
@@ -768,7 +770,7 @@ mod tests {
             );
             let (first, rest) = out.split_once(&want).unwrap_or_else(|| panic!("{n}: {out}"));
             assert!(first.contains("First") && !first.contains("gh workflow run"), "{n}: {out}");
-            assert!(rest.contains("no merge broke it") && rest.contains("advisory"), "{n}: {out}");
+            assert!(rest.contains("advisory") && rest.contains("changed the workflow") && rest.contains("Skip this after"), "{n}: {out}");
             assert!(!rest.contains(&format!("ref={BASE}")), "{n}: {out}");
         }
     }

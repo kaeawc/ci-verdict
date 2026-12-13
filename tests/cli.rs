@@ -147,9 +147,9 @@ fn main_says_how_old_main_was_when_each_pull_request_passed() {
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     let s = |i: usize| &ids[i - 1][..7];
     let want = format!(
-        "- `{}` c5\n  - `rust` passed on pull request 5, on a main at least 2 merges older, without `{}`, `{}`\n\
-         - `{}` c4\n  - `rust` passed on pull request 4, and no merge came between that run and this one\n\
-         - `{}` c3\n  - `rust` didn't pass on pull request 3: skipped\n\
+        "- `{}` c5\n  - on pull request 5, `rust` passed on a main at least 2 merges older, without `{}`, `{}`\n\
+         - `{}` c4\n  - on pull request 4, `rust` passed on the main just before this merge, or an older one\n\
+         - `{}` c3\n  - on pull request 3, `rust` didn't pass (skipped)\n\
          - `{}` c2\n  - not the merge of a pull request in the list\n",
         s(5),
         s(4),
@@ -161,12 +161,14 @@ fn main_says_how_old_main_was_when_each_pull_request_passed() {
     assert!(out.contains(&want), "{out}\nwant {want}");
     // One merge.
     let (_, out, _) = main(&ids[3], "prs.json");
-    assert!(out.contains("only merge") && out.contains("\n- `rust` passed on pull request 5, on a main"), "{out}");
+    assert!(out.contains("only merge") && out.contains("\n- on pull request 5, `rust` passed on a main"), "{out}");
 
     // Nothing to say is an error, not a quiet report.
     std::fs::write(root.join("other.json"), format!("[{}]", pr(1, ""))).expect("write");
     std::fs::write(root.join("bad.json"), format!("[{}]", pr(5, &rust("SUCCESS", "x")))).expect("write");
-    for file in ["other.json", "bad.json", "gone.json", "rust.log"] {
+    std::fs::write(root.join("name.json"), format!("[{}]", pr(5, &rust("SUCCESS", "02:30:00").replace("rust", "Rust tests"))))
+        .expect("write");
+    for file in ["name.json", "other.json", "bad.json", "gone.json", "rust.log"] {
         let (code, out, err) = main(&ids[0], file);
         assert_eq!((code, out.as_str()), (Some(2), ""), "{file}: {err}");
     }
