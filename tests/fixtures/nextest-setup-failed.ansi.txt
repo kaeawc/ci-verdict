@@ -1,0 +1,14 @@
+[1minfo[0m: experimental features enabled: setup-scripts
+[1m[32m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+────────────
+[32;1m Nextest run[0m ID [1m00000000-0000-4000-8000-000000000000[0m with nextest profile: [1msetup[0m
+[32;1m    Starting[0m [1m8[0m tests across [1m2[0m binaries
+[32;1m       SETUP[0m [      1/1] [34;1mbad[0m: ./setup.sh
+[31;1m  SETUP FAIL[0m [   0.008s] [34;1mbad[0m: ./setup.sh
+
+    (script [31;1mfailed[0m with exit code [1m3[0m)
+
+[31;1m  Cancelling[0m due to [31;1msetup script failure[0m
+────────────
+[31;1m     Summary[0m [   0.008s] [1m0[0m/[1m8[0m tests run: [1m0[0m [32;1mpassed[0m, [1m0[0m [33;1mskipped[0m
+[31;1merror[0m: setup script failed

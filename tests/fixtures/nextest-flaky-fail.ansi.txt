@@ -1,0 +1,26 @@
+[1minfo[0m: experimental features enabled: setup-scripts
+────────────
+[32;1m Nextest run[0m ID [1m00000000-0000-4000-8000-000000000000[0m with nextest profile: [1mflaky[0m
+[32;1m    Starting[0m [1m5[0m tests across [1m2[0m binaries ([1m3[0m tests [33;1mskipped[0m)
+[35;1m  TRY 1 FAIL[0m [   0.007s] (───) [35;1mfx::cli[0m [34;1mfails[0m
+[35;1m  TRY 1 FAIL[0m [   0.008s] (───) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m  TRY 2 PASS[0m [   0.007s] (1/5) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m  TRY 2 FAIL[0m [   0.007s] (2/5) [35;1mfx::cli[0m [34;1mfails[0m
+[35;1m TRY 1 FL+LK[0m [   0.310s] (───) [35;1mfx::cli[0m [34;1mfails_and_leaks[0m
+[35;1mTRY 1 LKFAIL[0m [   0.310s] (───) [35;1mfx::cli[0m [34;1mleaks[0m
+[31;1mTRY 2 LKFAIL[0m [   0.311s] (3/5) [35;1mfx::cli[0m [34;1mleaks[0m
+[31;1m TRY 2 FL+LK[0m [   0.311s] (4/5) [35;1mfx::cli[0m [34;1mfails_and_leaks[0m
+[33;1m        SLOW[0m [>  1.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[35;1mTRY 1 TRMNTG[0m [>  2.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[35;1m   TRY 1 TMT[0m [   2.004s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[33;1m  TRY 2 SLOW[0m [>  1.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[31;1mTRY 2 TRMNTG[0m [>  2.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[31;1m   TRY 2 TMT[0m [   2.003s] (5/5) [35;1mfx::cli[0m [34;1mhangs[0m
+────────────
+[31;1m     Summary[0m [   4.008s] [1m5[0m tests run: [1m0[0m [32;1mpassed[0m, [1m4[0m [31;1mfailed[0m ([1m1[0m due to being [31;1mleaky[0m), [1m1[0m [31;1mtimed out[0m, [1m3[0m [33;1mskipped[0m
+[31;1m FLKY-FL 2/2[0m [   0.007s] (1/5) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m  TRY 2 FAIL[0m [   0.007s] (2/5) [35;1mfx::cli[0m [34;1mfails[0m
+[31;1mTRY 2 LKFAIL[0m [   0.311s] (3/5) [35;1mfx::cli[0m [34;1mleaks[0m
+[31;1m TRY 2 FL+LK[0m [   0.311s] (4/5) [35;1mfx::cli[0m [34;1mfails_and_leaks[0m
+[31;1m   TRY 2 TMT[0m [   2.003s] (5/5) [35;1mfx::cli[0m [34;1mhangs[0m
+[31;1merror[0m: test run failed

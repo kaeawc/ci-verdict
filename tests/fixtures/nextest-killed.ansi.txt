@@ -1,0 +1,25 @@
+[1minfo[0m: experimental features enabled: setup-scripts
+[1m[32m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+────────────
+[32;1m Nextest run[0m ID [1m00000000-0000-4000-8000-000000000000[0m with nextest profile: [1mci[0m
+[32;1m    Starting[0m [1m2[0m tests across [1m2[0m binaries ([1m6[0m tests [33;1mskipped[0m)
+[31;1m        FAIL[0m [   0.007s] (1/2) [35;1mfx::cli[0m [34;1mfails[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    out
+    test fails ... FAILED
+
+    failures:
+
+    failures:
+        fails
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+    [0m[31;1mthread 'fails' panicked at tests/cli.rs:6:39:[0m
+    [31;1mboom[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[33;1m        SLOW[0m [>  1.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m

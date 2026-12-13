@@ -1,0 +1,90 @@
+[35;1m  TRY 1 ABRT[0m [   0.008s] (───) [35;1mfx::cli[0m [34;1maborts[0m
+[32;1m        PASS[0m [   0.010s] (1/7) [35;1mfx::cli[0m [34;1mpasses[0m
+[35;1m  TRY 1 FAIL[0m [   0.011s] (───) [35;1mfx::cli[0m [34;1mfails_plain[0m
+[35;1m  TRY 1 FAIL[0m [   0.011s] (───) [35;1mfx::cli[0m [34;1mflaky[0m
+[35;1m  TRY 1 FAIL[0m [   0.011s] (───) [35;1mfx::cli[0m [36mm[0m[36m::[0m[34;1mnested_fail[0m
+[35;1m  TRY 1 FAIL[0m [   0.010s] (───) [35;1mfx::cli[0m [34;1mfails_second[0m
+[31;1m  TRY 2 FAIL[0m [   0.008s] (2/7) [35;1mfx::cli[0m [34;1mfails_second[0m
+[31;1m  TRY 2 FAIL[0m [   0.009s] (3/7) [35;1mfx::cli[0m [36mm[0m[36m::[0m[34;1mnested_fail[0m
+[31;1m  TRY 2 FAIL[0m [   0.009s] (4/7) [35;1mfx::cli[0m [34;1mfails_plain[0m
+[33;1m  TRY 2 PASS[0m [   0.009s] (5/7) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m  TRY 2 ABRT[0m [   0.009s] (6/7) [35;1mfx::cli[0m [34;1maborts[0m
+[35;1m   TRY 1 TMT[0m [  30.006s] (───) [35;1mfx::cli[0m [34;1mslow[0m
+[31;1m   TRY 2 TMT[0m [  30.007s] (7/7) [35;1mfx::cli[0m [34;1mslow[0m
+────────────
+[31;1m     Summary[0m [  60.015s] [1m7[0m tests run: [1m2[0m [32;1mpassed[0m ([1m1[0m [33;1mflaky[0m), [1m4[0m [31;1mfailed[0m, [1m1[0m [31;1mtimed out[0m, [1m0[0m [33;1mskipped[0m
+[33;1m   FLAKY 2/2[0m [   0.009s] (5/7) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m  TRY 2 FAIL[0m [   0.008s] (2/7) [35;1mfx::cli[0m [34;1mfails_second[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test fails_second ... FAILED
+
+    failures:
+
+    failures:
+        fails_second
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+
+    [0m[31;1mthread 'fails_second' (140687797) panicked at tests/cli.rs:9:5:[0m
+    [31;1mboom[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[31;1m  TRY 2 FAIL[0m [   0.009s] (3/7) [35;1mfx::cli[0m [36mm[0m[36m::[0m[34;1mnested_fail[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test m::nested_fail ... FAILED
+
+    failures:
+
+    failures:
+        m::nested_fail
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+
+    [0m[31;1mthread 'm::nested_fail' (140687798) panicked at tests/cli.rs:32:9:[0m
+    [31;1mit's "bad" $(x)[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[31;1m  TRY 2 FAIL[0m [   0.009s] (4/7) [35;1mfx::cli[0m [34;1mfails_plain[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test fails_plain ... FAILED
+
+    failures:
+
+    failures:
+        fails_plain
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+
+    [0m[31;1mthread 'fails_plain' (140687799) panicked at tests/cli.rs:5:5:[0m
+    [31;1massertion `left == right` failed: left right[0m
+      left: 1
+     right: 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[31;1m  TRY 2 ABRT[0m [   0.009s] (6/7) [35;1mfx::cli[0m [34;1maborts[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test[0m
+
+    (test [31;1maborted[0m with signal [1m6[0m: SIGABRT)
+
+[31;1m   TRY 2 TMT[0m [  30.007s] (7/7) [35;1mfx::cli[0m [34;1mslow[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test[0m
+
+    (test [31;1mtimed out[0m)
+
+[31;1merror[0m: test run failed

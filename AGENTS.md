@@ -6,7 +6,8 @@ Decides which CI checks a change needs, and whether they all passed.
 
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
-- `src/main.rs`: commands; gets the changed paths from `git diff`.
+- `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
+- `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
 unknown path runs everything, a missing or skipped planned job is red. A change that makes any input run *less*
@@ -46,5 +47,4 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Next
 
-1. `main`: from a red run on main, the merges it covers and the exact command to rerun each failed test.
-2. Run beside rust-build's `changes.sh` and `result.sh` until they agree, then replace them.
+1. Run beside rust-build's `changes.sh` and `result.sh` until they agree, then replace them.
