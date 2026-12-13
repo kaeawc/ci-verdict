@@ -1,0 +1,103 @@
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	﻿2026-12-13T01:02:30.0000000Z [32;1m        PASS[0m [   0.008s] (1/7) [35;1mfx::cli[0m [34;1mpasses[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000001Z [31;1m     SIGABRT[0m [   0.007s] (2/7) [35;1mfx::cli[0m [34;1maborts[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000002Z [31;1m        FAIL[0m [   0.008s] (3/7) [35;1mfx::cli[0m [34;1mfails_plain[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000003Z [31;1m        FAIL[0m [   0.008s] (4/7) [35;1mfx::cli[0m [34;1mflaky[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000004Z [31;1m        FAIL[0m [   0.008s] (5/7) [35;1mfx::cli[0m [34;1mfails_second[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000005Z [31;1m        FAIL[0m [   0.008s] (6/7) [35;1mfx::cli[0m [36mm[0m[36m::[0m[34;1mnested_fail[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000006Z [31;1m     TIMEOUT[0m [  30.006s] (7/7) [35;1mfx::cli[0m [34;1mslow[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000007Z ────────────
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000008Z [31;1m     Summary[0m [  30.006s] [1m7[0m tests run: [1m1[0m [32;1mpassed[0m, [1m5[0m [31;1mfailed[0m, [1m1[0m [31;1mtimed out[0m, [1m0[0m [33;1mskipped[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000009Z [31;1m     SIGABRT[0m [   0.007s] (2/7) [35;1mfx::cli[0m [34;1maborts[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000010Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000011Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000012Z     running 1 test[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000013Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000014Z     (test [31;1maborted[0m with signal [1m6[0m: SIGABRT)
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000015Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000016Z [31;1m        FAIL[0m [   0.008s] (3/7) [35;1mfx::cli[0m [34;1mfails_plain[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000017Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000018Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000019Z     running 1 test
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000020Z     test fails_plain ... FAILED
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000021Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000022Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000023Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000024Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000025Z         fails_plain
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000026Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000027Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000028Z     [0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000029Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000030Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000031Z     [0m[31;1mthread 'fails_plain' (140703884) panicked at tests/cli.rs:5:5:[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000032Z     [31;1massertion `left == right` failed: left right[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000033Z       left: 1
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000034Z      right: 2
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000035Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000036Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000037Z [31;1m        FAIL[0m [   0.008s] (4/7) [35;1mfx::cli[0m [34;1mflaky[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000038Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000039Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000040Z     running 1 test
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000041Z     test flaky ... FAILED
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000042Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000043Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000044Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000045Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000046Z         flaky
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000047Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000048Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000049Z     [0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000050Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000051Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000052Z     [0m[31;1mthread 'flaky' (140703887) panicked at tests/cli.rs:26:9:[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000053Z     [31;1mfirst[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000054Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000055Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000056Z [31;1m        FAIL[0m [   0.008s] (5/7) [35;1mfx::cli[0m [34;1mfails_second[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000057Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000058Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000059Z     running 1 test
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000060Z     test fails_second ... FAILED
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000061Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000062Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000063Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000064Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000065Z         fails_second
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000066Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000067Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000068Z     [0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000069Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000070Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000071Z     [0m[31;1mthread 'fails_second' (140703890) panicked at tests/cli.rs:9:5:[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000072Z     [31;1mboom[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000073Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000074Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000075Z [31;1m        FAIL[0m [   0.008s] (6/7) [35;1mfx::cli[0m [36mm[0m[36m::[0m[34;1mnested_fail[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000076Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000077Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000078Z     running 1 test
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000079Z     test m::nested_fail ... FAILED
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000080Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000081Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000082Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000083Z     failures:
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000084Z         m::nested_fail
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000085Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000086Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000087Z     [0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000088Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000089Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000090Z     [0m[31;1mthread 'm::nested_fail' (140703891) panicked at tests/cli.rs:32:9:[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000091Z     [31;1mit's "bad" $(x)[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000092Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000093Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000094Z [31;1m     TIMEOUT[0m [  30.006s] (7/7) [35;1mfx::cli[0m [34;1mslow[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000095Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000096Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000097Z     running 1 test[0m
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000098Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:30.0000099Z     (test [31;1mtimed out[0m)
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:31.0000100Z 
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:31.0000101Z [31;1merror[0m: test run failed
+rust	Run cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"	2026-12-13T01:02:31.0000102Z 

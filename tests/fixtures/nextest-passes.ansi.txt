@@ -1,0 +1,40 @@
+[1minfo[0m: experimental features enabled: setup-scripts
+[1m[32m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+────────────
+[32;1m Nextest run[0m ID [1m00000000-0000-4000-8000-000000000000[0m with nextest profile: [1mtmpass[0m
+[32;1m    Starting[0m [1m5[0m tests across [1m2[0m binaries ([1m3[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.007s] (1/5) [35;1mfx::cli[0m [34;1mpasses[0m
+[31;1m        FAIL[0m [   0.008s] (2/5) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test flaky ... FAILED
+
+    failures:
+
+    failures:
+        flaky
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+    [0m[31;1mthread 'flaky' panicked at tests/cli.rs:11:22:[0m
+    [31;1massertion failed: std::env::var("NEXTEST_ATTEMPT").unwrap() != "1"[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[33;1m        LEAK[0m [   0.310s] (3/5) [35;1mfx::cli[0m [34;1mleaks[0m
+[31;1m TERMINATING[0m [>  1.000s] (───) [35;1mfx::cli[0m [34;1mhangs[0m
+[31;1m TERMINATING[0m [>  1.000s] (───) [35;1mfx::cli[0m [34;1mslow_pass[0m
+[33;1mTIMEOUT-PASS[0m [   1.002s] (4/5) [35;1mfx::cli[0m [34;1mslow_pass[0m
+[33;1mTIMEOUT-PASS[0m [   1.002s] (5/5) [35;1mfx::cli[0m [34;1mhangs[0m
+────────────
+[31;1m     Summary[0m [   1.002s] [1m5[0m tests run: [1m4[0m [32;1mpassed[0m ([1m1[0m [33;1mleaky[0m), [1m1[0m [31;1mfailed[0m, [1m3[0m [33;1mskipped[0m
+[32;1m        PASS[0m [   0.007s] (1/5) [35;1mfx::cli[0m [34;1mpasses[0m
+[33;1m        LEAK[0m [   0.310s] (3/5) [35;1mfx::cli[0m [34;1mleaks[0m
+[33;1m        SKIP[0m [         ] (───) [35;1mfx::cli[0m [34;1mfails[0m
+[33;1m        SKIP[0m [         ] (───) [35;1mfx::cli[0m [34;1mfails_and_leaks[0m
+[33;1m        SKIP[0m [         ] (───) [35;1mfx::cli[0m [34;1mpasses_too[0m
+[33;1m SLOW+TMPASS[0m [   1.002s] (4/5) [35;1mfx::cli[0m [34;1mslow_pass[0m
+[33;1m SLOW+TMPASS[0m [   1.002s] (5/5) [35;1mfx::cli[0m [34;1mhangs[0m
+[31;1m        FAIL[0m [   0.008s] (2/5) [35;1mfx::cli[0m [34;1mflaky[0m
+[31;1merror[0m: test run failed

@@ -44,13 +44,28 @@ ci-verdict result --plan plan.json --needs needs.json >> "$GITHUB_STEP_SUMMARY"
 `needs.json` is GitHub's `${{ toJSON(needs) }}`. Job ids must match the check names. A check that was planned but
 skipped is red, so a typo in a job's condition can't pass as green.
 
+`main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
+`JOB=FILE`; it needs no network:
+
+```bash
+gh run view --job <job id> --log-failed > rust.log
+ci-verdict main --base <last green sha> --log rust=rust.log
+```
+
+It prints the merges since that commit and, for each failed nextest test, the `gh workflow run` command that reruns it
+alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
+`--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
+
+If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
+report says so and adds a command for the whole job. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Planned, or green |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run |
-| 2 | Can't decide: a bad config, an unknown commit, a missing file |
+| 2 | Can't decide: a bad config, an unknown commit, a missing or empty file, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
 
 ## Limits
 

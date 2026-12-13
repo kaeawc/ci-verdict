@@ -1,0 +1,609 @@
+//! What to rerun to find the merge that broke main: from the failed jobs' logs and the merges
+//! since the last green commit. Pure: no git, no files.
+
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use anyhow::ensure;
+
+/// A merge on main, as `git log --first-parent` lists it.
+pub(crate) struct Commit {
+    pub(crate) sha: String,
+    pub(crate) subject: String,
+}
+
+/// The log of one failed job.
+pub(crate) struct Log {
+    pub(crate) job: String,
+    /// Where it came from, for the error that names it.
+    pub(crate) file: String,
+    pub(crate) text: String,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Failure {
+    binary: String,
+    name: String,
+}
+
+/// What a nextest Summary line counts.
+struct Summary {
+    ran: usize,
+    planned: usize,
+    failed: usize,
+}
+
+/// One `cargo nextest run` in a log.
+#[derive(Default)]
+struct Run {
+    /// `None` if the log stops before it.
+    summary: Option<Summary>,
+    /// The failed tests nextest lists after the Summary.
+    failed: Vec<Failure>,
+}
+
+impl Run {
+    fn is_complete(&self) -> bool {
+        self.summary.as_ref().is_some_and(|s| s.ran == s.planned && s.ran > 0)
+    }
+}
+
+/// The line without carriage returns and ANSI codes (`gh run view` shows them as `^[[`), and without what GitHub puts in
+/// front of it: `job<TAB>step<TAB>` from `gh run view --log`, a byte order mark, and the timestamp.
+fn body(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    // `gh run view` shows the escape character as `^[`.
+    let line = line.replace('\r', "").replace("^[[", "\x1b[");
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // A CSI sequence ends at the first byte from `@` to `~`.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    let mut rest = plain.as_str();
+    let mut tabs = rest.splitn(3, '\t');
+    if let (Some(_), Some(_), Some(after)) = (tabs.next(), tabs.next(), tabs.next())
+        && is_stamped(after.trim_start_matches('\u{feff}'))
+    {
+        rest = after;
+    }
+    let rest = rest.trim_start_matches('\u{feff}');
+    match rest.split_once(' ') {
+        Some((stamp, after)) if is_stamped(rest) && stamp.ends_with('Z') => after.to_owned(),
+        _ => rest.to_owned(),
+    }
+}
+
+/// Starts with `2026-12-13T01:02:32.6547597Z `.
+fn is_stamped(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 20
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && s.split_once(' ').is_some_and(|(stamp, _)| stamp.len() < 40 && stamp.contains('T') && stamp.ends_with('Z'))
+}
+
+/// What a nextest status line says about one test: the test and whether it passed. nextest
+/// right-aligns the status in 12 columns and indents what a test prints by 4, which tells the two
+/// apart. A status that isn't known to be a pass is a failure.
+fn status_line(line: &str) -> Option<(Failure, bool)> {
+    let (column, rest) = line.split_once(" [")?;
+    let status = column.trim_start();
+    let width = column.chars().count();
+    if status.is_empty() || width < 12 || (width > 12 && status != column) {
+        return None;
+    }
+    let (time, rest) = rest.split_once("] ")?;
+    if time.len() < 9 || !time.bytes().all(|b| b" .>s0123456789".contains(&b)) {
+        return None;
+    }
+    // `(1/7)`, which `--show-progress none` leaves out.
+    let test = rest.strip_prefix('(').and_then(|r| r.split_once(") ")).map_or(rest, |(_, test)| test);
+    let (binary, name) = test.split_once(' ')?;
+    let passed = matches!(status, "PASS" | "SLOW" | "LEAK" | "SLOW + LEAK" | "SLOW+TMPASS" | "TIMEOUT-PASS" | "SKIP")
+        || status.starts_with("FLAKY ");
+    Some((Failure { binary: binary.to_owned(), name: name.trim().to_owned() }, passed))
+}
+
+/// Reads `[   0.1s] 3/8 tests run: 1 passed (1 slow), 1 failed, 1 timed out, 0 skipped`. `None` if
+/// there is anything else in it.
+fn summary(text: &str) -> Option<Summary> {
+    let (tests, counts) = text.split_once("] ")?.1.split_once(" run: ")?;
+    let tests = tests.split(' ').next()?;
+    let (ran, planned) = tests.split_once('/').unwrap_or((tests, tests));
+    let mut failed = 0;
+    let mut depth = 0;
+    let outside_parentheses = |c: &char| {
+        depth += i32::from(*c == '(') - i32::from(*c == ')');
+        depth == 0 && *c != ')'
+    };
+    for part in counts.chars().filter(outside_parentheses).collect::<String>().split(',') {
+        let (n, label) = part.trim().split_once(' ')?;
+        let n: usize = n.parse().ok()?;
+        match label {
+            "failed" | "exec failed" | "timed out" => failed += n,
+            "passed" | "skipped" => {}
+            _ => return None,
+        }
+    }
+    Some(Summary { ran: ran.parse().ok()?, planned: planned.parse().ok()?, failed })
+}
+
+/// The nextest runs in a log, and whether `cargo test` failed outside them (doctests, most often).
+/// Each run must list as many failed tests as its Summary counts.
+fn runs(text: &str) -> Result<(Vec<Run>, bool), String> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut cargo_test_failed = false;
+    for line in text.lines().map(body) {
+        if line.starts_with(" Nextest run ID ") {
+            runs.push(Run::default());
+        } else if let Some(rest) = line.strip_prefix("     Summary [") {
+            let summary = Some(summary(rest).ok_or_else(|| format!("can't read `{}`", line.trim()))?);
+            match runs.last_mut() {
+                Some(run) if run.summary.is_none() => run.summary = summary,
+                _ => runs.push(Run { summary, failed: Vec::new() }),
+            }
+        } else if let Some((test, passed)) = status_line(&line) {
+            match runs.last_mut() {
+                Some(run) if run.summary.is_some() && !passed && !run.failed.contains(&test) => run.failed.push(test),
+                Some(_) => {}
+                None => runs.push(Run::default()),
+            }
+        } else if line.starts_with("test result: FAILED") && runs.last().is_none_or(|run| run.summary.is_some()) {
+            // Before the Summary it would be a nextest test's own output, under `--no-capture`.
+            cargo_test_failed = true;
+        }
+    }
+    for run in &runs {
+        if let Some(s) = &run.summary
+            && s.failed != run.failed.len()
+        {
+            return Err(format!("a Summary line counts {} failed tests but {} are listed after it", s.failed, run.failed.len()));
+        }
+    }
+    Ok((runs, cargo_test_failed))
+}
+
+/// Quoted so that a shell reads it back as one word.
+fn quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b)) {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A nextest filter that selects exactly this test.
+fn filter(f: &Failure) -> String {
+    let escape = |s: &str| s.replace('\\', "\\\\").replace(')', "\\)").replace(',', "\\,");
+    format!("binary_id(={}) & test(={})", escape(&f.binary), escape(&f.name))
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..7.min(sha.len())]
+}
+
+/// What one log says, as paragraphs, and the commands to run: one for each failed test, and one for
+/// the whole job if something else may have failed. A run that stopped early can hide a failure:
+/// nextest doesn't list a test that was waiting for its retry.
+fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let (runs, cargo_test_failed) = runs(text)?;
+    let mut notes = Vec::new();
+    if cargo_test_failed {
+        notes.push("`cargo test` seems to have failed in this log, perhaps a doctest. Its tests aren't listed here.".to_owned());
+    } else if runs.is_empty() {
+        notes.push("No test result was found in this log: the job failed before or outside the tests.".to_owned());
+    }
+    for run in runs.iter().filter(|run| !run.is_complete()) {
+        notes.push(match &run.summary {
+            Some(s) => format!("In a nextest run in this log, {} of {} tests ran.", s.ran, s.planned),
+            None => "A nextest run in this log stops before its Summary, so failures may be missing from it.".to_owned(),
+        });
+    }
+    let mut seen = HashSet::new();
+    let failed = runs.iter().flat_map(|run| &run.failed).filter(|test| seen.insert(*test));
+    let mut commands: Vec<String> = failed.map(|test| format!("{job} -f test={}", quote(&filter(test)))).collect();
+    if commands.is_empty() && notes.is_empty() {
+        notes.push("The tests passed in this log, so the job failed outside them.".to_owned());
+    }
+    if commands.is_empty() || cargo_test_failed || runs.iter().any(|run| !run.is_complete()) {
+        commands.push(job.to_owned());
+    }
+    Ok((notes, commands))
+}
+
+/// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
+/// can't tell what failed.
+pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log]) -> anyhow::Result<String> {
+    ensure!(!commits.is_empty(), "no merges in the range");
+    ensure!(!logs.is_empty(), "no logs");
+    // Bisecting: the middle merge splits the range in two.
+    let middle = &commits[commits.len() / 2].sha;
+    let mut jobs = HashSet::new();
+    let mut details = String::new();
+    let mut count = 0;
+    for log in logs {
+        ensure!(!log.job.is_empty(), "{}: the job name is empty", log.file);
+        ensure!(jobs.insert(&log.job), "{}: the job `{}` is given twice", log.file, log.job);
+        ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
+        let job = format!("gh workflow run {} -f job={} -f ref={middle}", quote(workflow), quote(&log.job));
+        let (notes, commands) = findings(&log.text, &job).map_err(|e| anyhow::anyhow!("{}: {e}", log.file))?;
+        count += commands.len();
+        let _ = writeln!(details, "\n### {}", log.job);
+        for note in notes {
+            let _ = writeln!(details, "\n{note}");
+        }
+        for command in commands {
+            let _ = writeln!(details, "\n```bash\n{command}\n```");
+        }
+    }
+    let mut out = String::from("## Main is red\n\n");
+    if let [only] = commits {
+        let _ = writeln!(out, "`{}` {} is the only merge in the range.\n", short(&only.sha), only.subject);
+        out.push_str("A failure below confirms it. A pass means the failure is flaky, or its cause is outside the range.\n");
+    } else {
+        let _ = writeln!(out, "{} merges in the range, newest first:\n", commits.len());
+        for c in commits {
+            let _ = writeln!(out, "- `{}` {}", short(&c.sha), c.subject);
+        }
+        let _ = writeln!(
+            out,
+            "\nThe commands below test `{}`, the middle one. Then run `ci-verdict main` again with the same logs and half the range:\n\n\
+             - it fails there: `--base {base} --head {middle}`\n\
+             - it passes there: `--base {middle} --head {}`",
+            short(middle),
+            commits[0].sha
+        );
+        if count > 1 {
+            out.push_str("\nFollow one at a time: each failure can have its own cause.\n");
+        }
+    }
+    Ok(out + &details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANSI: &str = include_str!("../tests/fixtures/nextest-fail.ansi.txt");
+    const PLAIN: &str = include_str!("../tests/fixtures/nextest-fail.plain.txt");
+    const API: &str = include_str!("../tests/fixtures/nextest-fail.api.txt");
+    const VIEW: &str = include_str!("../tests/fixtures/nextest-fail.view.txt");
+    const RETRIES: &str = include_str!("../tests/fixtures/nextest-retries.ansi.txt");
+    const PASS_API: &str = include_str!("../tests/fixtures/nextest-pass.api.txt");
+    const PASS_VIEW: &str = include_str!("../tests/fixtures/nextest-pass.view.txt");
+    const PASSES: &str = include_str!("../tests/fixtures/nextest-passes.ansi.txt");
+    const TWO_RUNS: &str = include_str!("../tests/fixtures/nextest-two-runs.ansi.txt");
+    const FLAKY_FAIL: &str = include_str!("../tests/fixtures/nextest-flaky-fail.ansi.txt");
+    const NO_COUNTER: &str = include_str!("../tests/fixtures/nextest-no-counter.ansi.txt");
+    const KILLED: &str = include_str!("../tests/fixtures/nextest-killed.ansi.txt");
+    const STRESS: &str = include_str!("../tests/fixtures/nextest-stress.ansi.txt");
+    const SETUP_FAILED: &str = include_str!("../tests/fixtures/nextest-setup-failed.ansi.txt");
+    const NO_TESTS: &str = include_str!("../tests/fixtures/nextest-no-tests.ansi.txt");
+    const RETRY_CANCELLED: &str = include_str!("../tests/fixtures/nextest-retry-cancelled.plain.txt");
+    const AND_DOCTEST: &str = include_str!("../tests/fixtures/nextest-and-doctest.plain.txt");
+
+    const BASE: &str = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e";
+
+    fn commits(n: usize) -> Vec<Commit> {
+        // Newest first, like git log.
+        (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}") }).collect()
+    }
+
+    fn log(job: &str, text: &str) -> Log {
+        Log { job: job.into(), file: format!("{job}.log"), text: text.into() }
+    }
+
+    fn report_of(text: &str) -> anyhow::Result<String> {
+        report("ci.yml", BASE, &commits(1), &[log("rust", text)])
+    }
+
+    /// The tests the report reruns, as `binary name`.
+    fn names(text: &str) -> Vec<String> {
+        let out = report_of(text).expect("readable");
+        out.lines()
+            .filter_map(|l| l.split_once(" -f test='binary_id(=")?.1.strip_suffix(")'"))
+            .map(|filter| filter.replace(") & test(=", " "))
+            .collect()
+    }
+
+    /// A report that reruns the whole job, and no test.
+    fn job_only(text: &str) -> String {
+        let out = report_of(text).expect("report");
+        assert!(out.contains(&format!("```bash\ngh workflow run ci.yml -f job=rust -f ref={}\n```", commits(1)[0].sha)), "{out}");
+        assert!(!out.contains("-f test="), "{out}");
+        out
+    }
+
+    /// A run that prints `headers` as nextest does, live and after a Summary that counts `n`
+    /// failures of 3 tests.
+    fn synthetic(n: usize, headers: &[&str]) -> String {
+        let mut out = String::from(" Nextest run ID 1 with nextest profile: ci\n    Starting 3 tests across 1 binary\n");
+        for h in headers {
+            out.push_str(&format!("{h}\n"));
+        }
+        out.push_str(&format!("     Summary [   0.100s] 3 tests run: {} passed, {n} failed, 0 skipped\n", 3 - n));
+        for h in headers {
+            out.push_str(&format!("{h}\n    some output\n"));
+        }
+        out
+    }
+
+    const FAIL_X: &str = "        FAIL [   0.008s] (1/3) a::b t::x";
+    const FAIL_Y: &str = "        FAIL [   0.008s] (2/3) a::b t::y";
+
+    #[test]
+    fn every_form_of_the_log_gives_the_same_failures() {
+        let want =
+            ["fx::cli aborts", "fx::cli fails_plain", "fx::cli flaky", "fx::cli fails_second", "fx::cli m::nested_fail", "fx::cli slow"];
+        for (form, text) in [("ansi", ANSI), ("plain", PLAIN), ("api", API), ("view", VIEW)] {
+            assert_eq!(names(text), want, "{form}");
+        }
+    }
+
+    #[test]
+    fn a_flaky_test_that_passed_is_not_a_failure() {
+        let found = names(RETRIES);
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert!(!found.iter().any(|n| n.ends_with(" flaky")), "{found:?}");
+    }
+
+    #[test]
+    fn real_logs_with_the_rarer_statuses_give_every_failure() {
+        let want = ["fx::cli flaky", "fx::cli fails", "fx::cli leaks", "fx::cli fails_and_leaks", "fx::cli hangs"];
+        assert_eq!(names(FLAKY_FAIL), want);
+        // `--final-status-level all`: one failure among PASS, LEAK, SKIP and SLOW+TMPASS.
+        assert_eq!(names(PASSES), ["fx::cli flaky"]);
+        // `--show-progress none` leaves out the `(1/7)`.
+        assert_eq!(names(NO_COUNTER), ["fx::cli fails"]);
+    }
+
+    /// Every status nextest 0.9.152 prints after its Summary, from `write_status_line_prefix`,
+    /// `status_str`, `short_status_str` and `write_skip_line` in its displayer.
+    #[test]
+    fn only_a_status_known_to_be_a_pass_is_one() {
+        for status in ["PASS", "SLOW", "LEAK", "SLOW + LEAK", "SLOW+TMPASS", "TIMEOUT-PASS", "FLAKY 2/3", "FLAKY 10/10", "SKIP"] {
+            let out = job_only(&synthetic(0, &[&format!("{status:>12} [   0.008s] (1/3) a::b t::x")]));
+            assert!(out.contains("The tests passed"), "{status}: {out}");
+        }
+        for status in [
+            "FAIL",
+            "FAIL + LEAK",
+            "LEAK-FAIL",
+            "XFAIL",
+            "TIMEOUT",
+            "ABORT",
+            "ABORT SIG 42",
+            "SIGSEGV",
+            "TRY 2 FAIL",
+            "TRY 2 FL+LK",
+            "TRY 2 LKFAIL",
+            "TRY 2 XFAIL",
+            "TRY 2 TMT",
+            "TRY 2 ABORT",
+            "TRY 2 SIG 42",
+            "TRY 10 LKFAIL",
+            "FLKY-FL 2/2",
+            "FLKY-FL 10/10",
+            // Not one of nextest's.
+            "Odd?",
+        ] {
+            let line = format!("{status:>12} [   0.008s] (1/3) a::b t::x");
+            assert_eq!(names(&synthetic(1, &[&line])), ["a::b t::x"], "{status}");
+            assert!(report_of(&synthetic(0, &[&line])).is_err(), "{status}: the Summary counts no failure");
+        }
+    }
+
+    #[test]
+    fn a_failure_in_the_second_run_is_found() {
+        assert_eq!(names(TWO_RUNS), ["fx::cli fails", "fx::cli fails_and_leaks", "fx::cli leaks"]);
+        let text = synthetic(0, &[]) + &synthetic(1, &[FAIL_X]);
+        assert_eq!(names(&text), ["a::b t::x"]);
+    }
+
+    #[test]
+    fn a_test_that_failed_in_two_runs_gets_one_command() {
+        let text = synthetic(1, &[FAIL_X]) + &synthetic(2, &[FAIL_X, FAIL_Y]);
+        assert_eq!(names(&text), ["a::b t::x", "a::b t::y"]);
+        assert_eq!(names(&synthetic(1, &[FAIL_X, FAIL_X])), ["a::b t::x"], "nor does a line that is there twice");
+    }
+
+    #[test]
+    fn one_run_cannot_make_up_for_the_count_of_another() {
+        let lost = synthetic(2, &[FAIL_X]);
+        let extra = synthetic(1, &[FAIL_X, FAIL_Y]);
+        for text in [&lost, &extra, &(lost.clone() + &extra), &(extra.clone() + &lost)] {
+            let err = report_of(text).expect_err("mismatch");
+            assert!(format!("{err:#}").contains("rust.log"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn what_a_test_prints_is_not_nextests() {
+        let mut text = synthetic(1, &[FAIL_X]);
+        // nextest indents it by 4.
+        for line in synthetic(1, &[FAIL_Y]).lines() {
+            text.push_str(&format!("    {line}\n"));
+        }
+        text.push_str("    FAIL [   0.008s] (2/3) a::b t::forged\n");
+        assert_eq!(names(&text), ["a::b t::x"]);
+        // One that looks exactly like nextest's is caught by the count.
+        text.push_str("        FAIL [   0.008s] (2/3) a::b t::forged\n");
+        assert!(report_of(&text).is_err());
+    }
+
+    #[test]
+    fn a_summary_that_cannot_be_read_is_an_error_naming_the_log() {
+        for text in [STRESS, "     Summary [   0.100s] 3 tests run: 1 passed, 1 wobbly, 0 skipped\n", "     Summary [   0.100s] all well\n"]
+        {
+            let err = report_of(text).expect_err("unreadable");
+            assert!(format!("{err:#}").contains("rust.log"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn without_nextest_the_job_failed_outside_the_tests() {
+        let out = job_only("error[E0308]: mismatched types\nerror: could not compile `x`\n");
+        assert!(out.contains("No test result"), "{out}");
+    }
+
+    #[test]
+    fn a_log_that_stops_before_the_summary_says_failures_may_be_missing() {
+        let started = " Nextest run ID 1 with nextest profile: ci\n";
+        for text in [KILLED, started, FAIL_X, &(synthetic(0, &[]) + KILLED)] {
+            let out = job_only(text);
+            assert!(out.contains("before its Summary") && out.contains("may be missing"), "{out}");
+            assert!(!out.contains("No test result") && !out.contains("The tests passed"), "{out}");
+        }
+        // What another run found is still there.
+        let out = report_of(&(synthetic(1, &[FAIL_X]) + KILLED)).expect("report");
+        assert!(out.contains("test(=t::x)") && out.contains("may be missing"), "{out}");
+        assert_eq!(out.matches("gh workflow run").count(), 2, "the test and the job: {out}");
+    }
+
+    #[test]
+    fn the_tests_passed_only_if_all_of_them_ran() {
+        for text in [PASS_API, PASS_VIEW] {
+            assert!(job_only(text).contains("The tests passed"));
+        }
+        let stopped = "     Summary [   0.100s] 3/8 tests run: 3 passed (1 slow, 1 leaky), 0 skipped\n";
+        let passed = synthetic(0, &[]);
+        for (text, ran) in [
+            (SETUP_FAILED, "0 of 8"),
+            (NO_TESTS, "0 of 0"),
+            (stopped, "3 of 8"),
+            (&(passed.clone() + NO_TESTS), "0 of 0"),
+            (&(SETUP_FAILED.to_owned() + &passed), "0 of 8"),
+        ] {
+            let out = job_only(text);
+            assert!(out.contains(&format!("{ran} tests ran")) && !out.contains("The tests passed"), "{ran}: {out}");
+        }
+    }
+
+    /// `retried` failed once and was waiting for its retry when another test's failure stopped the
+    /// run. nextest neither counts nor lists it.
+    #[test]
+    fn a_run_that_stopped_early_reruns_the_whole_job_too() {
+        assert_eq!(names(RETRY_CANCELLED), ["fx::cli stops_the_run"]);
+        let out = report_of(RETRY_CANCELLED).expect("report");
+        assert!(out.contains("2 of 3 tests ran"), "{out}");
+        assert_eq!(out.matches("gh workflow run").count(), 2, "the test and the job: {out}");
+    }
+
+    #[test]
+    fn a_cargo_test_failure_reruns_the_whole_job() {
+        // nextest fails, then a doctest does.
+        assert_eq!(names(AND_DOCTEST), ["fx::cli stops_the_run"]);
+        let doctest = AND_DOCTEST.split_once("   Doc-tests fx").expect("doctests").1;
+        for (text, commands) in [(AND_DOCTEST, 2), (&(synthetic(0, &[]) + doctest), 1), (doctest, 1)] {
+            let out = report_of(text).expect("report");
+            assert!(out.contains("`cargo test` seems to have failed"), "{out}");
+            assert!(!out.contains("The tests passed") && !out.contains("No test result"), "{out}");
+            assert_eq!(out.matches("gh workflow run").count(), commands, "{out}");
+        }
+        // nextest indents what a test prints, and that says `test result: FAILED` too.
+        assert!(!report_of(&AND_DOCTEST.replace(doctest, "")).expect("report").contains("`cargo test` seems to have failed"));
+    }
+
+    /// `--no-capture` shows what a test prints as it is, while the run goes.
+    #[test]
+    fn a_test_result_inside_a_nextest_run_is_not_cargo_tests() {
+        let printed = "\ntest result: FAILED. 0 passed; 1 failed\n     Summary [";
+        let flaky = synthetic(0, &[]).replace("\n     Summary [", printed);
+        assert!(job_only(&flaky).contains("The tests passed"));
+        let failed = synthetic(1, &[FAIL_X]).replace("\n     Summary [", printed);
+        assert_eq!(report_of(&failed).expect("report").matches("gh workflow run").count(), 1);
+    }
+
+    #[test]
+    fn carriage_returns_change_nothing() {
+        let terminal = format!("\r{}", PLAIN.replace('\n', "\r\n\r"));
+        assert_eq!(names(&terminal), names(PLAIN));
+    }
+
+    #[test]
+    fn one_command_per_failed_test_with_the_binary_and_the_name() {
+        let out = report_of(ANSI).expect("report");
+        let sha = &commits(1)[0].sha;
+        assert!(
+            out.contains(&format!("gh workflow run ci.yml -f job=rust -f ref={sha} -f test='binary_id(=fx::cli) & test(=m::nested_fail)'")),
+            "{out}"
+        );
+        assert_eq!(out.matches("gh workflow run").count(), 6, "{out}");
+        assert_eq!(out.matches("```bash").count(), 6, "{out}");
+    }
+
+    #[test]
+    fn what_came_from_a_log_or_an_argument_is_quoted() {
+        let header = r"        FAIL [   0.008s] (1/3) a::b it's $(x) `y` (z, \w)";
+        let out = report("my flow.yml", BASE, &commits(1), &[log("a b;c", &synthetic(1, &[header]))]).expect("report");
+        let want = format!(
+            r"gh workflow run 'my flow.yml' -f job='a b;c' -f ref={} -f test='binary_id(=a::b) & test(=it'\''s $(x\) `y` (z\, \\w\))'",
+            commits(1)[0].sha
+        );
+        assert!(out.contains(&want), "{out}\nwant {want}");
+    }
+
+    #[test]
+    fn the_ref_is_the_middle_merge_and_both_next_ranges_are_given() {
+        // Newest first; the index of the merge to test, by the number of merges.
+        for (n, middle) in [(2, 1), (3, 1), (4, 2)] {
+            let all = commits(n);
+            let out = report("ci.yml", BASE, &all, &[log("rust", "boom\n")]).expect("report");
+            let (head, middle) = (&all[0].sha, &all[middle].sha);
+            assert!(out.contains(&format!("-f ref={middle}\n")), "{n}: {out}");
+            // `git log base..head` is empty when both are the same.
+            assert!(middle != BASE && middle != head, "{n}: {out}");
+            assert!(out.contains(&format!("- it fails there: `--base {BASE} --head {middle}`\n")), "{n}: {out}");
+            assert!(out.contains(&format!("- it passes there: `--base {middle} --head {head}`\n")), "{n}: {out}");
+            for c in &all {
+                assert!(out.contains(&format!("- `{}` {}\n", &c.sha[..7], c.subject)), "{n}: {out}");
+            }
+            assert!(!out.contains("only merge"), "{n}: {out}");
+        }
+    }
+
+    #[test]
+    fn one_merge_cannot_be_narrowed() {
+        for text in ["boom\n", ANSI] {
+            let out = report_of(text).expect("report");
+            assert!(out.contains("only merge") && out.contains(&format!("-f ref={}", commits(1)[0].sha)), "{out}");
+            assert!(out.contains("confirms") && out.contains("flaky") && out.contains("outside the range"), "{out}");
+            assert!(!out.contains("--base") && !out.contains("--head") && !out.contains("middle"), "{out}");
+        }
+    }
+
+    #[test]
+    fn several_failures_are_followed_one_at_a_time() {
+        let of = |logs: &[Log]| report("ci.yml", BASE, &commits(3), logs).expect("report");
+        let advice = "one at a time";
+        assert!(of(&[log("rust", ANSI)]).contains(advice), "several tests");
+        assert!(of(&[log("rust", "x"), log("policy", "x")]).contains(advice), "several jobs");
+        assert!(!of(&[log("rust", "x")]).contains(advice), "one job");
+        assert!(!of(&[log("rust", &synthetic(1, &[FAIL_X]))]).contains(advice), "one test");
+    }
+
+    #[test]
+    fn jobs_come_in_the_order_given_and_each_is_listed_once() {
+        let out = report("ci.yml", BASE, &commits(1), &[log("rust", ANSI), log("policy", "x")]).expect("report");
+        assert!(out.find("job=rust").expect("rust") < out.find("job=policy").expect("policy"), "{out}");
+        assert!(report("ci.yml", BASE, &commits(1), &[log("rust", ANSI), log("rust", ANSI)]).is_err());
+    }
+
+    #[test]
+    fn what_cannot_be_reported_is_an_error() {
+        let of = |commits: &[Commit], logs: &[Log]| report("ci.yml", BASE, commits, logs);
+        assert!(of(&[], &[log("rust", "x")]).is_err(), "no merges");
+        assert!(of(&commits(1), &[]).is_err(), "no logs");
+        assert!(of(&commits(1), &[log("rust", "  \n")]).is_err(), "empty log");
+        assert!(of(&commits(1), &[log("", "x")]).is_err(), "empty job");
+    }
+}

@@ -1,0 +1,102 @@
+        PASS [   0.008s] (1/7) fx::cli passes
+     SIGABRT [   0.007s] (2/7) fx::cli aborts
+        FAIL [   0.008s] (3/7) fx::cli fails_plain
+        FAIL [   0.008s] (4/7) fx::cli flaky
+        FAIL [   0.008s] (5/7) fx::cli fails_second
+        FAIL [   0.008s] (6/7) fx::cli m::nested_fail
+     TIMEOUT [  30.006s] (7/7) fx::cli slow
+────────────
+     Summary [  30.006s] 7 tests run: 1 passed, 5 failed, 1 timed out, 0 skipped
+     SIGABRT [   0.007s] (2/7) fx::cli aborts
+  stdout ───
+
+    running 1 test
+
+    (test aborted with signal 6: SIGABRT)
+
+        FAIL [   0.008s] (3/7) fx::cli fails_plain
+  stdout ───
+
+    running 1 test
+    test fails_plain ... FAILED
+
+    failures:
+
+    failures:
+        fails_plain
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    
+  stderr ───
+
+    thread 'fails_plain' (140703884) panicked at tests/cli.rs:5:5:
+    assertion `left == right` failed: left right
+      left: 1
+     right: 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.008s] (4/7) fx::cli flaky
+  stdout ───
+
+    running 1 test
+    test flaky ... FAILED
+
+    failures:
+
+    failures:
+        flaky
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    
+  stderr ───
+
+    thread 'flaky' (140703887) panicked at tests/cli.rs:26:9:
+    first
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.008s] (5/7) fx::cli fails_second
+  stdout ───
+
+    running 1 test
+    test fails_second ... FAILED
+
+    failures:
+
+    failures:
+        fails_second
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    
+  stderr ───
+
+    thread 'fails_second' (140703890) panicked at tests/cli.rs:9:5:
+    boom
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.008s] (6/7) fx::cli m::nested_fail
+  stdout ───
+
+    running 1 test
+    test m::nested_fail ... FAILED
+
+    failures:
+
+    failures:
+        m::nested_fail
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    
+  stderr ───
+
+    thread 'm::nested_fail' (140703891) panicked at tests/cli.rs:32:9:
+    it's "bad" $(x)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+     TIMEOUT [  30.006s] (7/7) fx::cli slow
+  stdout ───
+
+    running 1 test
+
+    (test timed out)
+
+error: test run failed

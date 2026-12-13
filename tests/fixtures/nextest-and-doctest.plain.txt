@@ -1,0 +1,52 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+────────────
+ Nextest run ID 00000000-0000-0000-0000-000000000000 with nextest profile: default
+    Starting 1 test across 2 binaries (2 tests skipped)
+        FAIL [   0.510s] (1/1) fx::cli stops_the_run
+  stdout ───
+
+    running 1 test
+    test stops_the_run ... FAILED
+
+    failures:
+
+    failures:
+        stops_the_run
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.50s
+
+  stderr ───
+
+    thread 'stops_the_run' (142764417) panicked at tests/cli.rs:2:89:
+    boom
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.510s] 1 test run: 0 passed, 1 failed, 2 skipped
+        FAIL [   0.510s] (1/1) fx::cli stops_the_run
+error: test run failed
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+   Doc-tests fx
+
+running 1 test
+test src/lib.rs - one (line 1) ... FAILED
+
+failures:
+
+---- src/lib.rs - one (line 1) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (142764768) panicked at src/lib.rs:5:1:
+assertion failed: fx::one() == 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    src/lib.rs - one (line 1)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+error: doctest failed, to rerun pass `--doc`

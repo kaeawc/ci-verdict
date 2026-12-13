@@ -1,0 +1,13 @@
+2026-12-13T02:24:31.6250740Z ────────────
+2026-12-13T02:24:31.6252239Z [32;1m Nextest run[0m ID [1m0c1af818-1493-434e-992c-914c132e3ab4[0m with nextest profile: [1mci[0m
+2026-12-13T02:24:31.6265296Z [32;1m    Starting[0m [1m8[0m tests across [1m2[0m binaries
+2026-12-13T02:24:31.6704880Z [32;1m        PASS[0m [   0.044s] (1/8) [35;1mci-verdict::cli[0m [34;1mwhat_cannot_be_decided_is_neither_green_nor_red[0m
+2026-12-13T02:24:31.6725489Z [32;1m        PASS[0m [   0.045s] (2/8) [35;1mci-verdict::cli[0m [34;1ma_plan_is_judged_against_what_ran[0m
+2026-12-13T02:24:31.6795200Z [32;1m        PASS[0m [   0.007s] (3/8) [35;1mci-verdict::bin/ci-verdict[0m [36mplan::tests[0m[36m::[0m[34;1ma_check_that_could_never_run_is_refused[0m
+2026-12-13T02:24:31.6814918Z [32;1m        PASS[0m [   0.012s] (4/8) [35;1mci-verdict::bin/ci-verdict[0m [36mplan::tests[0m[36m::[0m[34;1ma_check_runs_when_one_of_its_paths_changed[0m
+2026-12-13T02:24:31.6881440Z [32;1m        PASS[0m [   0.007s] (5/8) [35;1mci-verdict::bin/ci-verdict[0m [36mresult::tests[0m[36m::[0m[34;1ma_plan_that_needs_nothing_is_green_but_an_empty_one_is_not[0m
+2026-12-13T02:24:31.6915786Z [32;1m        PASS[0m [   0.012s] (6/8) [35;1mci-verdict::bin/ci-verdict[0m [36mplan::tests[0m[36m::[0m[34;1min_doubt_everything_runs[0m
+2026-12-13T02:24:31.6968711Z [32;1m        PASS[0m [   0.007s] (7/8) [35;1mci-verdict::bin/ci-verdict[0m [36mresult::tests[0m[36m::[0m[34;1mgreen_needs_every_planned_check[0m
+2026-12-13T02:24:31.6970686Z [32;1m        PASS[0m [   0.008s] (8/8) [35;1mci-verdict::bin/ci-verdict[0m [36mresult::tests[0m[36m::[0m[34;1manything_else_is_red_and_says_why[0m
+2026-12-13T02:24:31.6986200Z ────────────
+2026-12-13T02:24:31.6987978Z [32;1m     Summary[0m [   0.072s] [1m8[0m tests run: [1m8[0m [32;1mpassed[0m, [1m0[0m [33;1mskipped[0m
