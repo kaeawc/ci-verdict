@@ -953,9 +953,35 @@ fn a_package_at_the_top_has_only_its_code() {
     std::fs::write(root.join("odd/main.rs"), "fn main() {}").expect("write");
     let manifest = "[package]\nname = 'top'\nversion = '0.1.0'\nedition = '2024'\n[[bin]]\nname = 'odd'\npath = 'odd/main.rs'\n";
     std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
-    std::fs::write(root.join("ci-verdict.toml"), "nothing = ['docs/**']\n[check.top]\ncrates = ['top']\n").expect("write");
+    std::fs::write(root.join("ci-verdict.toml"), "nothing = ['docs/**', 'odd/**']\n[check.top]\ncrates = ['top']\n").expect("write");
     let files = ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "docs/a.md", "data.bin"];
     assert_eq!(runs(&root, "top", &files), ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "data.bin"]);
     let (_, out, _) = plan_paths(&root, "data.bin\n", &[], None);
     assert!(out.contains("nothing in the config covers data.bin"), "{out}");
+}
+
+#[test]
+fn crates_are_followed_out_of_their_place() {
+    let root = workspace("crates_moved", "nothing = ['**']\n[check.app]\ncrates = ['app']\n[check.lone]\ncrates = ['lone']\n");
+    // Cargo's settings replace a dependency too.
+    std::fs::create_dir_all(root.join(".cargo")).expect("mkdir");
+    std::fs::write(root.join(".cargo/config.toml"), "[patch.crates-io]\nlog = { path = 'vendor/unused' }\n").expect("write");
+    // A crate outside the repository can't change here, but it can build from one that does.
+    let outside = root.with_file_name("crates_outside");
+    std::fs::create_dir_all(outside.join("src")).expect("mkdir");
+    std::fs::write(outside.join("src/lib.rs"), "").expect("write");
+    let back =
+        "[package]\nname = 'outside'\nversion = '0.1.0'\n[workspace]\n[dependencies]\next = { path = '../crates_moved/vendor/ext' }\n";
+    std::fs::write(outside.join("Cargo.toml"), back).expect("write");
+    let manifest = root.join("crates/lone/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).expect("read");
+    std::fs::write(manifest, format!("{text}[dependencies]\noutside = {{ path = '../../../crates_outside' }}\n")).expect("write");
+    #[cfg(unix)]
+    {
+        std::fs::rename(root.join("crates/deep"), root.join("vendor/deep")).expect("move");
+        std::os::unix::fs::symlink("../vendor/deep", root.join("crates/deep")).expect("link");
+        assert_eq!(runs(&root, "app", &["vendor/deep/src/lib.rs", "crates/deep"]), ["vendor/deep/src/lib.rs", "crates/deep"]);
+    }
+    let files = ["vendor/unused/src/lib.rs", "vendor/ext/src/lib.rs", "crates/app/src/lib.rs"];
+    assert_eq!(runs(&root, "lone", &files), files[..2]);
 }

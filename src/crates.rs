@@ -118,8 +118,7 @@ impl<'a> Graph<'a> {
             // Reading another workspace can add patches.
             let next = todo.pop().or_else(|| self.patches.iter().find(|p| !seen.contains(*p)).cloned());
             let Some(folder) = next else { break };
-            // What is outside the repository can't change in it.
-            if !seen.insert(folder.clone()) || !folder.starts_with(self.top) {
+            if !seen.insert(folder.clone()) {
                 continue;
             }
             if !self.packages.contains_key(&folder) {
@@ -141,7 +140,7 @@ impl<'a> Graph<'a> {
             }
         }
         found.extend(self.shared.iter().cloned());
-        // A link changes where it leads to.
+        // A link changes where it leads to. What is outside the repository can't change in it.
         let real: Vec<PathBuf> = found.iter().filter_map(|f| f.canonicalize().ok()).collect();
         Ok(Folders(found.iter().chain(&real).filter_map(|f| f.strip_prefix(self.top).ok()).map(Path::to_owned).collect()))
     }
