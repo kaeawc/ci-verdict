@@ -285,12 +285,12 @@ fn listed(file: &Path) -> anyhow::Result<Vec<String>> {
     } else {
         text = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
     }
-    paths_in(&text)
+    paths_in(&text, work_tree().ok().flatten().as_deref())
 }
 
 /// The paths in a list. Anything that may not be what git calls the file is refused: under a wrong name a file can match
 /// a pattern that says it needs no check.
-fn paths_in(list: &[u8]) -> anyhow::Result<Vec<String>> {
+fn paths_in(list: &[u8], top: Option<&Path>) -> anyhow::Result<Vec<String>> {
     let text = std::str::from_utf8(list).context("--paths: a name isn't UTF-8")?;
     let nul = text.contains('\0');
     // Two lists in one, only one of them made with `-z`, would hide the files of the other.
@@ -298,14 +298,16 @@ fn paths_in(list: &[u8]) -> anyhow::Result<Vec<String>> {
     let paths: Vec<&str> = if nul { text.split('\0').collect() } else { text.lines().collect() };
     let mut named = Vec::new();
     for path in paths.into_iter().filter(|p| !p.is_empty()) {
-        // How `git ls-files --others` names a repository inside this one. `git diff` names it without the slash.
-        let path = path.strip_suffix('/').unwrap_or(path);
+        // `git ls-files --others` names a repository inside this one with a slash at the end, and `git diff` without.
+        // Any other folder would hide the files in it.
+        let nested = |folder: &&str| top.is_some_and(|top| top.join(folder).join(".git").exists());
+        let path = path.strip_suffix('/').filter(nested).unwrap_or(path);
         let wrong = if path.contains(char::is_control) || path.starts_with('\u{feff}') {
-            "has a control character or a byte order mark in it: was all of the list made with `-z`?"
+            "has a control character or a byte order mark in it, as in a list that only partly has `-z`"
         } else if !nul && path.contains(['"', '\\']) {
             "has a quote or a backslash: use `-z` in the git command, or it quotes such names"
         } else if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            "isn't a file's path from the top of the repository, like `src/main.rs`"
+            "isn't a file's path from the top of the repository, like `src/main.rs`. For a folder, list its files"
         } else {
             named.push(path.to_owned());
             continue;
