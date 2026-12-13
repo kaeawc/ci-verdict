@@ -174,4 +174,14 @@ mod tests {
         assert!((5..100).contains(&paths), "{paths}");
         assert!(search.find("b").is_none() || search.find("aaaaaaaa").is_none());
     }
+
+    /// Each range of a class is compared with the byte.
+    #[test]
+    fn a_class_costs_a_step_for_each_range() {
+        let least = |pattern: &str| {
+            let globs = Globs::new([pattern.to_owned()].iter()).expect("globs");
+            (0..10_000).find(|&steps| globs.search(steps).find(&"z".repeat(100)).is_some()).expect("steps")
+        };
+        assert!(least("*[acegikmoqsuwy]") > least("*[a-y]") + 1000);
+    }
 }

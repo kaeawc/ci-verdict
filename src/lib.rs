@@ -24,7 +24,8 @@
 //!
 //! The paths, and the config too, can come from a pull request. Nothing in them can end the process, and there are limits:
 //! [`Config::new`] refuses a config of more than 64 kB or 1000 entries, and [`Config::plan`] runs every check for a change that
-//! takes more than 10 million steps. On an Apple M3 Max that is about 40 ms, and 40 ms for the largest config (2026-12-13).
+//! takes more than 10 million steps. On an Apple M3 Max each of the two is at most
+//! about 40 ms of CPU (2026-12-13). Neither keeps a cache, so memory stays at tens of megabytes.
 //! Before parsing TOML, limit its size.
 //!
 //! [`Check::why`] holds a path from the change, cut if it is long. It can hold a newline or markup, so escape it before you
