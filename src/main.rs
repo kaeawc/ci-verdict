@@ -96,11 +96,23 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 config.all("--all was given")
             } else {
                 let base = base.context("give --base or --all")?;
-                let changed = changed(&base, head.as_deref().unwrap_or("HEAD"))?;
+                let head = head.as_deref().unwrap_or("HEAD");
+                let changed = changed(&base, head, &[])?;
                 let own = in_work_tree(&path)?;
-                // A change that narrows the config must not be judged by the narrowed one.
                 // A submodule or a linked directory changes under its own name, not the config's.
-                match changed.iter().find(|p| own.iter().any(|own| own.starts_with(p))) {
+                let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
+                if config.strict {
+                    let uncovered = |paths: Vec<String>| paths.into_iter().filter(|p| !config.covers(p) && !is_own(p)).collect::<Vec<_>>();
+                    // A change to the config can take the rule of a file that didn't change.
+                    if changed.iter().any(is_own) {
+                        all_covered(&uncovered(files(head)?))?;
+                    } else if !uncovered(changed.clone()).is_empty() {
+                        // A file that is gone needs no rule, so it only runs everything.
+                        all_covered(&uncovered(self::changed(&base, head, &["--diff-filter=d"])?))?;
+                    }
+                }
+                // A change that narrows the config must not be judged by the narrowed one.
+                match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
                     None => config.plan(&changed),
                 }
@@ -181,13 +193,45 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 
 /// Paths that differ between the two commits. A rename counts as both its paths, and a submodule counts even if
 /// `.gitmodules` says to ignore it.
-fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
+fn changed(base: &str, head: &str, more: &[&str]) -> anyhow::Result<Vec<String>> {
     let out = Command::new("git")
-        .args(["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "--end-of-options", base, head, "--"])
+        .args(["diff", "--name-only", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"])
+        .args(more)
+        .args(["--end-of-options", base, head, "--"])
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+    Ok(paths(&out.stdout))
+}
+
+/// Every file of a commit.
+fn files(commit: &str) -> anyhow::Result<Vec<String>> {
+    let out = git(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", commit])?;
+    ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(paths(&out.stdout))
+}
+
+fn paths(nul_separated: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(nul_separated).split_terminator('\0').map(str::to_owned).collect()
+}
+
+/// An error that names the files a strict config has no rule for, if there are any.
+fn all_covered(uncovered: &[String]) -> anyhow::Result<()> {
+    const SHOWN: usize = 100;
+    // The dash keeps a path from being the first thing on a line, where GitHub would look for a command.
+    let mut list = String::new();
+    for path in uncovered.iter().take(SHOWN) {
+        list += &format!("\n- {}", escaped(path));
+    }
+    if uncovered.len() > SHOWN {
+        list += &format!("\nand {} more", uncovered.len() - SHOWN);
+    }
+    let n = match uncovered.len() {
+        0 => return Ok(()),
+        1 => "1 file has".to_owned(),
+        n => format!("{n} files have"),
+    };
+    anyhow::bail!("the config is strict and {n} no rule; add a pattern to a check's `paths`, `full` or `nothing`:{list}")
 }
 
 /// `file` as `changed` would name it: as given, with its directory resolved, and what it points to if it's a link. Empty

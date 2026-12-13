@@ -15,6 +15,9 @@ struct File {
     /// Paths known to need no check beyond the ones that always run.
     #[serde(default)]
     nothing: Vec<String>,
+    /// Refuse a file that no pattern covers, where otherwise every check would run.
+    #[serde(default)]
+    strict: bool,
     check: BTreeMap<String, CheckFile>,
 }
 
@@ -30,6 +33,7 @@ struct CheckFile {
 pub(crate) struct Config {
     full: GlobSet,
     nothing: GlobSet,
+    pub(crate) strict: bool,
     checks: BTreeMap<String, (bool, GlobSet)>,
 }
 
@@ -55,7 +59,7 @@ impl Config {
             ensure!(c.always == c.paths.is_empty(), "check `{name}`: set either `paths` or `always = true`");
             checks.insert(name, (c.always, globs(&c.paths)?));
         }
-        Ok(Self { full: globs(&file.full)?, nothing: globs(&file.nothing)?, checks })
+        Ok(Self { full: globs(&file.full)?, nothing: globs(&file.nothing)?, strict: file.strict, checks })
     }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
@@ -67,15 +71,19 @@ impl Config {
         Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
     }
 
+    /// Whether a pattern covers `path`. A check that always runs has none.
+    pub(crate) fn covers(&self, path: &str) -> bool {
+        self.full.is_match(path) || self.nothing.is_match(path) || self.checks.values().any(|(_, paths)| paths.is_match(path))
+    }
+
     pub(crate) fn plan(&self, changed: &[String]) -> Plan {
         // What forces everything: a path that asks for it, or one no entry knows.
-        let known = |p: &str| self.nothing.is_match(p) || self.checks.values().any(|(_, paths)| paths.is_match(p));
         let everything = if changed.is_empty() {
             Some("no changed files found, so everything runs".to_owned())
         } else if let Some(p) = changed.iter().find(|p| self.full.is_match(p)) {
             Some(format!("{p} needs every check"))
         } else {
-            changed.iter().find(|p| !known(p)).map(|p| format!("nothing in the config covers {p}, so everything runs"))
+            changed.iter().find(|p| !self.covers(p)).map(|p| format!("nothing in the config covers {p}, so everything runs"))
         };
         let decide = |(name, (always, paths)): (&String, &(bool, GlobSet))| {
             let (run, why) = if let Some(why) = &everything {
@@ -133,6 +141,14 @@ mod tests {
             (all.map(str::to_owned).to_vec(), "nothing in the config covers new/thing.bin, so everything runs".into())
         );
         assert_eq!(plan(&[]).0, all);
+    }
+
+    #[test]
+    fn a_path_is_covered_by_any_pattern_but_not_by_a_check_that_always_runs() {
+        let config = Config::parse(CONFIG).unwrap();
+        assert!([".github/workflows/ci.yml", "README.md", "docs/a/b", "a/b.rs", "Cargo.lock"].iter().all(|p| config.covers(p)));
+        assert!(!config.covers("new/thing.bin") && !config.covers("docs"));
+        assert!(!config.strict && Config::parse(&format!("strict = true\n{CONFIG}")).unwrap().strict);
     }
 
     #[test]

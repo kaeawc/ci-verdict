@@ -40,6 +40,11 @@ always = true
 nothing in the config covers turns on every check, and so does a change to the config itself. In a glob, `*` stops at
 `/` and `**` doesn't.
 
+To make sure every file has a rule, add `strict = true` at the top of the config. A changed file that no pattern covers
+is then exit 2, and the message names it. A change to the config checks every file in the repository, so turning
+`strict` on lists all that still need a rule. An `always` check is not a rule. A deleted file and the config itself need
+none, and `--all` doesn't look.
+
 A job can decide for itself in its first step. `--check` prints `rust=true` or `rust=false`, appends the same line to
 the file `$GITHUB_OUTPUT` names, and gives the reason on stderr. A pull request checkout is the merge commit, so the
 base is `HEAD^1`:
@@ -105,7 +110,7 @@ step that reported an error said: its first errors, or its last lines. A log fro
 | --- | --- |
 | 0 | Planned, or green |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run |
-| 2 | Can't decide: a bad config, an unknown commit, a missing or empty file, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
 
 ## Limits
 

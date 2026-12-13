@@ -57,6 +57,97 @@ fn what_cannot_be_decided_is_neither_green_nor_red() {
     assert_eq!(ci_verdict(&root, &["result", "--plan", "no.json", "--needs", "no.json"]).0, Some(2));
 }
 
+/// A commit on `root` with these files written, or removed where there is no text.
+fn commit(root: &Path, files: &[(&str, Option<&str>)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        match text {
+            Some(text) => {
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::fs::write(path, text).expect("write");
+            }
+            None => std::fs::remove_file(path).expect("remove"),
+        }
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "next"]);
+}
+
+#[test]
+fn a_strict_config_refuses_a_file_without_a_rule() {
+    let root = repo("strict");
+    let loose = std::fs::read_to_string(root.join("ci-verdict.toml")).expect("read");
+    let strict = format!("strict = true\nfull = ['ci/**']\n{loose}");
+    let plan = |args: &[&str]| ci_verdict_err(&root, &[&["plan", "--base", "HEAD^"], args].concat());
+
+    // Turning it on checks every file, not only the changed ones. The config needs no rule of its own.
+    commit(&root, &[("old.bin", Some("x"))]);
+    commit(&root, &[("ci-verdict.toml", Some(&strict))]);
+    let (code, out, err) = plan(&[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("1 file has no rule") && err.ends_with(":\n- old.bin\n"), "{err}");
+
+    // A file that is gone needs no rule, and still runs everything.
+    commit(&root, &[("old.bin", None)]);
+    let (code, out, err) = plan(&[]);
+    assert!(code == Some(0) && out.matches("\"run\":true").count() == 2 && out.contains("old.bin"), "{out}{err}");
+
+    // With a rule for every file the plan is the usual one, and can still skip.
+    commit(&root, &[("b.rs", Some("x"))]);
+    let (code, out, _) = plan(&[]);
+    assert!(code == Some(0) && out.contains("\"run\":false") && out.contains("b.rs changed"), "{out}");
+
+    // Neither `--check` nor a path that needs every check hides a new file.
+    commit(&root, &[("ci/x", Some("x")), ("new/::error::a", Some("x")), ("new/b", Some("x"))]);
+    for args in [&[][..], &["--check", "rust"]] {
+        let (code, out, err) = plan(args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(err.contains("2 files have no rule") && err.ends_with(":\n- new/::error::a\n- new/b\n"), "{err}");
+    }
+
+    // A changed file counts as much as a new one, its name can't start a line of its own, and the list has an end.
+    let many: Vec<String> = (0..101).map(|i| format!("z/{i}")).collect();
+    let mut files: Vec<(&str, Option<&str>)> = many.iter().map(|p| (p.as_str(), Some("x"))).collect();
+    files.extend([("new/b", Some("y")), ("new/c\n::error::d", Some("x"))]);
+    commit(&root, &files);
+    let (code, _, err) = plan(&[]);
+    assert!(code == Some(2) && err.contains("103 files have") && err.contains("\n- new/b\n- new/c\\n::error::d\n- z/0\n"), "{err}");
+    assert!(err.lines().count() == 102 && err.ends_with("\nand 3 more\n"), "{err}");
+
+    // Without `strict` the same change runs everything.
+    std::fs::write(root.join("loose.toml"), loose).expect("write");
+    let (code, out, _) = plan(&["--config", "loose.toml"]);
+    assert!(code == Some(0) && !out.contains("\"run\":false"), "{out}");
+}
+
+#[test]
+fn a_strict_config_cannot_drop_the_rule_of_an_unchanged_file() {
+    let root = repo("strict_narrowed");
+    let config = |nothing: &str| format!("strict = true\nnothing = [{nothing}]\n[check.rust]\npaths = ['*.rs']\n");
+    commit(&root, &[("ci-verdict.toml", Some(&config("'docs/**'")))]);
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD^"]).0, Some(0));
+    commit(&root, &[("ci-verdict.toml", Some(&config("")))]);
+    // Also from a subdirectory, where git may name paths from there.
+    let (code, _, err) = ci_verdict_err(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml"]);
+    assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
+    // It's the files of `--head` that count, not those checked out.
+    commit(&root, &[("docs/a.rs", None)]);
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD~2"]).0, Some(0));
+    let (code, _, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD~2", "--head", "HEAD^"]);
+    assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
+}
+
+#[test]
+fn a_subdirectory_sees_every_change_whatever_git_is_set_to_show() {
+    let root = repo("relative");
+    commit(&root, &[("docs/b", Some("x")), ("b.rs", Some("x"))]);
+    git(&root, &["config", "diff.relative", "true"]);
+    let (code, out) = ci_verdict(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"));
+    let (_, out) = ci_verdict(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml"]);
+    assert!(out.contains("b.rs changed"), "{out}");
+}
+
 /// Five commits, `c1` to `c5`, each adding a file. Returns their full ids, oldest first.
 fn history(name: &str) -> (PathBuf, Vec<String>) {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
