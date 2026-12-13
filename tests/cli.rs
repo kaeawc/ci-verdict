@@ -217,10 +217,10 @@ fn a_list_of_paths_is_judged_like_a_diff() {
 fn each_path_gets_the_plan_it_would_get_alone() {
     let root = repo("each");
     let paths = ["a.rs", "docs/a.rs", "Cargo.lock", "new \"x\"", "ci-verdict.toml", "a.rs"];
-    let (code, out, err) = plan_paths(&root, &paths.join("\n"), &["--each"], None);
+    let (code, out, err) = plan_paths(&root, &(paths.join("\0") + "\0"), &["--each"], None);
     assert_eq!((code, err.as_str(), out.lines().count()), (Some(0), "", paths.len()), "{out}");
     for (path, line) in paths.iter().zip(out.lines()) {
-        let (_, alone, _) = plan_paths(&root, path, &[], None);
+        let (_, alone, _) = plan_paths(&root, &format!("{path}\0"), &[], None);
         let path = path.replace('"', "\\\"");
         assert_eq!(line, format!("{{\"path\":\"{path}\",{}", alone.trim_start_matches('{').trim_end()));
     }
