@@ -44,8 +44,17 @@ jobs:
       # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
       - uses: kaeawc/ci-setup@b4eaa891241a77940739a1e4585c0252018c8d7a # v0.1.0
         id: setup
+        continue-on-error: true
         with:
           sha: ${{ inputs.ref }}
+      # Without its caches the job is only slower. Without the right code it stops here.
+      - if: steps.setup.outcome == 'failure'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install
+        env:
+          SHA: ${{ inputs.ref || github.sha }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest@0.9.152
@@ -62,9 +71,11 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
-      # Every run compiles this crate, so only its dependencies are worth saving.
+      # Only the dependencies. Every run compiles this crate, and a test could pass on files that an older run left.
       - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
-        run: cargo clean --locked --profile ci -p ci-verdict
+        run: |
+          cargo clean --locked --profile ci -p ci-verdict
+          rm -rf target/tmp
       - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
