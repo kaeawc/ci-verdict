@@ -37,6 +37,11 @@ cargo fmt --check && cargo lint && cargo t
 CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`, actionlint,
 zizmor, shellcheck and typos. `ci` is the one check to require.
 
+## Releasing
+
+Merging a version change publishes it, so it needs the owner's yes first. Read [RELEASING.md](RELEASING.md), which is the
+same in every tool.
+
 ## Main is red
 
 `ci-verdict main` (README) lists the merges since the last green commit, and prints the command that reruns the failed job
