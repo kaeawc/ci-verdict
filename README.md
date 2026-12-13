@@ -66,11 +66,15 @@ written.
 For files that aren't in a commit yet, give the paths instead of `--base`, one a line from the top of the repository:
 
 ```bash
-git diff --name-only --no-renames HEAD | ci-verdict plan --paths -
+{
+  git diff --name-only --no-renames --no-relative -z HEAD
+  git ls-files --others --exclude-standard --full-name -z :/    # the new files
+} | ci-verdict plan --paths -
 ```
 
-`--paths` takes a file or `-`. With `-z` in the git command, names with odd characters work too. New files aren't in that
-diff: add `git ls-files --others --exclude-standard`. An empty list runs everything.
+`--paths` takes a file or `-`. Without `-z`, git quotes names with unusual characters, and those are refused. So is a path
+that doesn't start at the top, like `./a.rs`, and a list in which only some names end in NUL. An empty list runs
+everything.
 
 To see what each file needs on its own, add `--each`. It prints a line for each path, with the plan as if only that file
 had changed:

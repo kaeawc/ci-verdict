@@ -208,10 +208,8 @@ impl Change<'_> {
         match self {
             Self::Commits(base, head) => changed(base, head, &["--diff-filter=d"]),
             Self::Listed(paths) => {
-                let root = work_tree()?.context("--paths with a strict config needs a work tree")?;
-                // Only "not found" is gone: a file that can't be looked at is there.
-                let gone = |p: &String| std::fs::symlink_metadata(root.join(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                Ok(paths.iter().filter(|p| !gone(p)).cloned().collect())
+                let there = There::now()?;
+                Ok(paths.iter().filter(|p| there.has(p)).cloned().collect())
             }
         }
     }
@@ -220,15 +218,44 @@ impl Change<'_> {
     fn files(&self) -> anyhow::Result<Vec<String>> {
         match self {
             Self::Commits(_, head) => files(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", head]),
-            // A listed file may be one git doesn't know yet, and one git knows may be gone.
+            // A listed file may be one git doesn't know yet.
             Self::Listed(paths) => {
-                let mut all = files(&["ls-files", "--full-name", "-z", "--", ":/"])?;
-                all.extend(paths.iter().cloned());
-                all.sort_unstable();
-                all.dedup();
-                Self::Listed(all).still_there()
+                let there = There::now()?;
+                let mut all: BTreeSet<&String> = there.tracked.difference(&there.deleted).collect();
+                all.extend(paths.iter().filter(|p| there.has(p)));
+                Ok(all.into_iter().cloned().collect())
             }
         }
+    }
+}
+
+/// Which files the work tree has now. Git knows a file that a sparse checkout leaves out from one that was deleted; the
+/// disk only tells about a file that git doesn't track.
+struct There {
+    root: PathBuf,
+    tracked: BTreeSet<String>,
+    deleted: BTreeSet<String>,
+}
+
+impl There {
+    fn now() -> anyhow::Result<Self> {
+        let root = work_tree()?.context("--paths with a strict config needs a work tree")?;
+        // From the top and without a pathspec: an environment variable can make git take `:/` literally.
+        let list = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&root).args(args).output().context("start git")?;
+            ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+            anyhow::Ok(split_nul(&out.stdout).into_iter().collect())
+        };
+        Ok(Self { tracked: list(&["ls-files", "-z"])?, deleted: list(&["ls-files", "--deleted", "-z"])?, root })
+    }
+
+    fn has(&self, path: &str) -> bool {
+        if self.tracked.contains(path) {
+            return !self.deleted.contains(path);
+        }
+        // Any other error is no proof that the file is gone.
+        let gone = |e: std::io::Error| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+        !std::fs::symlink_metadata(self.root.join(path)).is_err_and(gone)
     }
 }
 
@@ -240,10 +267,32 @@ fn listed(file: &Path) -> anyhow::Result<Vec<String>> {
     } else {
         text = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
     }
-    if text.contains(&0) {
-        return Ok(split_nul(&text));
+    paths_in(&text)
+}
+
+/// The paths in a list. Anything that may not be what git calls the file is refused: under a wrong name a file can match
+/// a pattern that says it needs no check.
+fn paths_in(list: &[u8]) -> anyhow::Result<Vec<String>> {
+    let text = std::str::from_utf8(list).context("--paths: a name isn't UTF-8")?;
+    let nul = text.contains('\0');
+    // Two lists in one, only one of them made with `-z`, would hide the files of the other.
+    ensure!(!nul || text.ends_with('\0'), "--paths: the list has a NUL but doesn't end in one: was all of it made with `-z`?");
+    let paths: Vec<&str> = if nul { text.split('\0').collect() } else { text.lines().collect() };
+    let mut named = Vec::new();
+    for path in paths.into_iter().filter(|p| !p.is_empty()) {
+        let wrong = if path.contains(char::is_control) || path.starts_with('\u{feff}') {
+            "has a control character or a byte order mark in it: was all of the list made with `-z`?"
+        } else if !nul && path.starts_with('"') {
+            "is quoted: use `-z` in the git command"
+        } else if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            "isn't a file's path from the top of the repository, like `src/main.rs`"
+        } else {
+            named.push(path.to_owned());
+            continue;
+        };
+        anyhow::bail!("--paths: `{}` {wrong}", escaped(path));
     }
-    Ok(String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
+    Ok(named)
 }
 
 /// One line for each of `names`, on stdout and in the file `$GITHUB_OUTPUT` names: all of them, or none.
