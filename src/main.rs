@@ -5,7 +5,7 @@ mod prs;
 mod red;
 mod result;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -138,10 +138,15 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let (base, head) = (commit(&base)?, commit(&head)?);
             ensure!(is_ancestor(&base, &head)?, "{base} is not an ancestor of {head}");
             let mut merges = merges(&base, &head)?;
-            let added = added_tests(&base, &head, &logs)?;
+            let failed =
+                logs.iter().flat_map(|log| red::failed_functions(&log.text)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            // Only a help: the report stands without it.
+            let changes = changed_functions(&base, &head, &failed).unwrap_or_else(|e| {
+                eprintln!("ci-verdict: can't tell which merge added a failed test: {e:#}");
+                red::Changes::new()
+            });
             for merge in &mut merges {
-                let mut names: Vec<&str> = added.iter().filter(|(_, sha)| **sha == merge.sha).map(|(name, _)| name.as_str()).collect();
-                names.sort_unstable();
+                let names = red::added(&changes, &failed, &merge.sha);
                 if !names.is_empty() {
                     let what = if names.len() == 1 { "the name of a failed test" } else { "the names of failed tests" };
                     merge.notes.push(format!("adds {}, {what}", red::functions(&names)));
@@ -149,7 +154,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             }
             if let Some(file) = prs {
                 let prs: Vec<prs::Pr> = read_json(&file)?;
-                how_they_passed(&prs, &mut merges, &head, &logs, &added).with_context(|| format!("{}", file.display()))?;
+                how_they_passed(&prs, &mut merges, &head, &logs, &changes).with_context(|| format!("{}", file.display()))?;
             }
             print!("{}", red::report(&workflow, &base, &merges, &logs)?);
             Ok(ExitCode::SUCCESS)
@@ -237,7 +242,7 @@ fn how_they_passed(
     merges: &mut [red::Commit],
     head: &str,
     logs: &[red::Log],
-    added: &HashMap<String, String>,
+    changes: &red::Changes,
 ) -> anyhow::Result<()> {
     for log in logs {
         ensure!(prs::knows(prs, &log.job), "no pull request has a check named `{}`", escaped(&log.job));
@@ -276,8 +281,7 @@ fn how_they_passed(
                         let mut what = format!("passed {}", prs::age(&missed));
                         // The merges that its run was too early for, newest first.
                         for sha in order[..at].iter().map(String::as_str).chain(missed) {
-                            let names: Vec<&str> =
-                                failed.iter().map(String::as_str).filter(|name| added.get(*name).is_some_and(|by| by == sha)).collect();
+                            let names = red::added_only(changes, failed, sha);
                             if !names.is_empty() {
                                 what += &format!(", before `{}` added {}", red::short(sha), red::functions(&names));
                             }
@@ -292,30 +296,22 @@ fn how_they_passed(
     Ok(())
 }
 
-/// The merge that added each failed test, for those that are new since `base`.
-fn added_tests(base: &str, head: &str, logs: &[red::Log]) -> anyhow::Result<HashMap<String, String>> {
-    let names: HashSet<String> = logs.iter().flat_map(|log| red::failed_functions(&log.text)).collect();
+/// How the merges after `base` up to `head` changed the functions in `names`.
+fn changed_functions(base: &str, head: &str, names: &[String]) -> anyhow::Result<red::Changes> {
     if names.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(red::Changes::new());
     }
-    let any = names.iter().map(String::as_str).collect::<Vec<_>>().join("|");
-    let out = git(&[
-        "log",
-        "--first-parent",
-        "--diff-merges=first-parent",
-        "--no-show-signature",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--unified=0",
-        "--extended-regexp",
-        "--format=%x00%H",
-        &format!("-Gfn +({any})([^A-Za-z0-9_]|$)"),
-        "--end-of-options",
-        &format!("{base}..{head}"),
-    ])?;
+    let out = Command::new("git")
+        .args(["log", "--first-parent", "--diff-merges=first-parent", "--no-show-signature", "--format=commit %H"])
+        .args(["--unified=0", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-O/dev/null"])
+        // Not the names: git refuses a pattern with a few thousand of them.
+        .args(["--extended-regexp", "-Gfn +[A-Za-z0-9_]", "--end-of-options", &format!("{base}..{head}"), "--", ":(top)*.rs"])
+        // In a partial clone, do without rather than use the network.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .context("start git")?;
     ensure!(out.status.success(), "git log: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(red::added_by(&String::from_utf8_lossy(&out.stdout), &names))
+    Ok(red::changes(&String::from_utf8_lossy(&out.stdout), &names.iter().cloned().collect()))
 }
 
 /// The commits on main up to `head` that landed after `time`, newest first.

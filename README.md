@@ -80,7 +80,8 @@ commit: if it fails there too, something outside the repository changed, or a me
 nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
-A merge that added a failed test says so. It may not be the one to blame: the code may have changed in another merge.
+A merge that adds a function with the name of a failed test says so. It may not be the one to blame: the code the test
+checks may have changed in another merge.
 
 A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
 

@@ -316,30 +316,60 @@ fn in_name(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric()
 }
 
-/// Which commit added each function in `names`, from `git log -p --format=%x00%H`, newest first. Not one that a commit
-/// only moved, nor one that was removed first: it isn't new.
-pub(crate) fn added_by(log: &str, names: &HashSet<String>) -> HashMap<String, String> {
-    let mut first: HashMap<String, (i32, String)> = HashMap::new();
-    for commit in log.split('\0') {
-        let (sha, patch) = commit.split_once('\n').unwrap_or((commit, ""));
-        let mut count: HashMap<&str, i32> = HashMap::new();
-        for line in patch.lines() {
-            let sign = match line.as_bytes().first() {
-                Some(b'+') if !line.starts_with("+++ ") => 1,
-                Some(b'-') if !line.starts_with("--- ") => -1,
-                _ => continue,
-            };
-            for after in line.split("fn ").skip(1) {
-                let name = after.trim_start().split(|c| !in_name(c)).next().unwrap_or_default();
-                if names.contains(name) {
-                    *count.entry(name).or_default() += sign;
-                }
-            }
-        }
-        // The oldest change counts, and it comes last.
-        first.extend(count.into_iter().filter(|(_, n)| *n != 0).map(|(name, n)| (name.to_owned(), (n, sha.to_owned()))));
+/// The name of the function that a line of Rust defines.
+fn defined(line: &str) -> Option<&str> {
+    let (before, after) = line.split_once("fn ")?;
+    let may_precede = |word: &str| {
+        matches!(word, "pub" | "async" | "const" | "unsafe" | "extern") || ["pub(", "#[", "\""].iter().any(|start| word.starts_with(start))
+    };
+    if !(before.is_empty() || before.ends_with(char::is_whitespace)) || !before.split_whitespace().all(may_precede) {
+        return None;
     }
-    first.into_iter().filter(|(_, (n, _))| *n > 0).map(|(name, (_, sha))| (name, sha)).collect()
+    let after = after.trim_start();
+    let (name, rest) = after.split_at(after.find(|c| !in_name(c))?);
+    (!name.is_empty() && rest.trim_start().starts_with(['(', '<'])).then_some(name)
+}
+
+/// The commits that changed how often a function is defined, and by how much, newest first.
+pub(crate) type Changes = HashMap<String, Vec<(String, i32)>>;
+
+/// The changes to the functions in `names`, from `git log -p --format='commit %H'`. A function that only moved has none.
+pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
+    let mut changes = Changes::new();
+    let mut sha = "";
+    for line in log.lines() {
+        // Every line of a patch starts with a space, a sign or a word of git's own, so none can look like this.
+        if let Some(next) = line.strip_prefix("commit ") {
+            sha = next;
+            continue;
+        }
+        let (sign, text) = match line.split_at_checked(1) {
+            Some(("+", text)) => (1, text),
+            Some(("-", text)) => (-1, text),
+            _ => continue,
+        };
+        let Some(name) = defined(text).filter(|name| names.contains(*name)) else { continue };
+        let of_name = changes.entry(name.to_owned()).or_default();
+        match of_name.last_mut() {
+            Some((last, n)) if last == sha => *n += sign,
+            _ => of_name.push((sha.to_owned(), sign)),
+        }
+    }
+    for of_name in changes.values_mut() {
+        of_name.retain(|(_, n)| *n != 0);
+    }
+    changes
+}
+
+/// Which of `names` the commit `sha` added.
+pub(crate) fn added<'a>(changes: &Changes, names: &'a [String], sha: &str) -> Vec<&'a str> {
+    let adds = |name: &&String| changes.get(*name).is_some_and(|c| c.iter().any(|(by, n)| by == sha && *n > 0));
+    names.iter().filter(adds).map(String::as_str).collect()
+}
+
+/// The same, without a function that changed more than once: there may be several of that name.
+pub(crate) fn added_only<'a>(changes: &Changes, names: &'a [String], sha: &str) -> Vec<&'a str> {
+    added(changes, names, sha).into_iter().filter(|name| changes.get(*name).is_some_and(|c| c.len() == 1)).collect()
 }
 
 /// `fn a`, `fn b` and how many more.
@@ -816,14 +846,38 @@ mod tests {
 
     #[test]
     fn a_patch_tells_which_commit_added_a_function() {
-        let names: HashSet<String> = ["new", "moved", "gone", "back", "twice"].map(str::to_owned).into();
+        let mut names = ["back", "gone", "moved", "new", "twice"].map(str::to_owned).to_vec();
         // Newest first, as git lists them.
-        let patch = "\0c3\n\n+++ b/fn new() {\n+fn new() {}\n+fn back() {}\n+fn twice() {}\n\
-                     \0c2\n\n--- a/x\n+++ b/x\n@@ -1 +1 @@ fn new() {\n-fn moved() {\n+    async fn moved() {\n-fn gone() {}\n-fn back() {}\n\
-                     \0c1\n\n+fn newer() {}\n+see fn  twice<T>() and fn other()\n";
-        let mut added: Vec<_> = added_by(patch, &names).into_iter().collect();
-        added.sort();
-        assert_eq!(added, [("new".to_owned(), "c3".to_owned()), ("twice".to_owned(), "c1".to_owned())]);
+        let patch = "commit c3\n\n--- a/x\n+++ b/fn new() {\n+fn new() {}\n+fn back() {}\n+fn twice() {}\n\
+                     commit c2\n\n@@ -1 +1 @@ fn new() {\n-fn moved() {\n+    async fn moved() {\n-fn gone() {}\n-fn back() {}\n\
+                     +commit c9\n+\0c9\n\
+                     commit c1\n\n+fn newer() {}\n+fn  twice<T>()\n";
+        let changes = changes(patch, &names.iter().cloned().collect());
+        let by = |sha: &str| added(&changes, &names, sha).join(" ");
+        assert_eq!([by("c3"), by("c2"), by("c1"), by("c9")], ["back new twice", "", "twice", ""]);
+        assert_eq!(added_only(&changes, &names, "c3"), ["new"], "the others changed before");
+        names.clear();
+        assert_eq!(added(&changes, &names, "c3"), [""; 0]);
+    }
+
+    #[test]
+    fn only_code_defines_a_function() {
+        for line in ["fn x() {", "    fn x<T>(", "pub(crate) async fn x ()", "#[test] fn x() {}", "pub unsafe extern \"C\" fn x()"] {
+            assert_eq!(defined(line), Some("x"), "{line}");
+        }
+        for line in [
+            "// fn x() was removed",
+            "/// fn x()",
+            "let s = \"fn x()\";",
+            "my_fn x()",
+            "see fn x()",
+            "fn x",
+            "fn x was",
+            "fn (u8)",
+            "`fn x()`",
+        ] {
+            assert_eq!(defined(line), None, "{line}");
+        }
     }
 
     #[test]

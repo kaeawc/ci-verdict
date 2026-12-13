@@ -196,7 +196,7 @@ fn main_names_the_merge_that_added_the_failed_test() {
     std::fs::write(root.join("prs.json"), format!("[{},{},{}]", pr(&c7, 20), pr(&c6, 99), pr(&ids[4], 99))).expect("write");
     std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
     // A patch must read the same whatever git is set to show.
-    for (key, value) in [("color.ui", "always"), ("diff.noprefix", "true"), ("diff.external", "false"), ("log.diffMerges", "off")] {
+    for (key, value) in [("color.ui", "always"), ("diff.orderFile", "gone"), ("diff.external", "false"), ("log.diffMerges", "off")] {
         git(&root, &["config", key, value]);
     }
     let s = |sha: &str| sha[..7].to_owned();
@@ -211,6 +211,16 @@ fn main_names_the_merge_that_added_the_failed_test() {
     let before = format!(", before `{}` added `fn {name}`\n", s(&c6));
     let notes: Vec<bool> = out.split_inclusive('\n').filter(|l| l.contains("on pull request")).map(|l| l.ends_with(&before)).collect();
     assert_eq!(notes, [true, false, true], "its run was older, it adds the test itself, it came earlier: {out}{err}");
+
+    // Without the patches there is still a report.
+    let out = Command::new("git").args(["rev-parse", "HEAD:a.rs"]).current_dir(&root).output().expect("git");
+    let blob = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let blob = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    std::fs::rename(&blob, root.join("blob")).expect("a loose object");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log"]);
+    assert!(code == Some(0) && out.contains("gh workflow run") && !out.contains("adds `fn"), "{out}");
+    assert!(err.contains("can't tell which merge added a failed test"), "{err}");
+    std::fs::rename(root.join("blob"), &blob).expect("put it back");
 
     // It was there at the base, so it isn't new.
     let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &c6, "--log", "rust=rust.log"]);
