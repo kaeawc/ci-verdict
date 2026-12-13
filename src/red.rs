@@ -177,9 +177,9 @@ fn runs(text: &str) -> Result<(Vec<Run>, bool), String> {
 /// not with the `shell:` GitHub adds to a script.
 fn step_header(lines: &[String]) -> Option<(&str, usize)> {
     let name = lines.first()?.strip_prefix("##[group]Run ")?;
-    let end = lines.iter().position(|l| l == "##[endgroup]")?;
+    let end = 1 + lines[1..].iter().position(|l| l == "##[endgroup]" || l.starts_with("##[group]"))?;
     let action = name.split(' ').next().is_some_and(|word| word.contains('@') || word.starts_with("./"));
-    (action || lines[..end].iter().any(|l| l.starts_with("shell: "))).then_some((name, end + 1))
+    (lines[end] == "##[endgroup]" && (action || lines[..end].iter().any(|l| l.starts_with("shell: ")))).then_some((name, end + 1))
 }
 
 /// What each step that reported an error said. There can be several: a step that may fail, the one that failed the job,
@@ -671,6 +671,10 @@ mod tests {
     #[test]
     fn a_group_the_step_prints_is_not_a_step() {
         let out = job_only(&step("##[group]Run tests\nerror: inside\n##[endgroup]\nbye", EXIT));
+        assert!(out.contains("\n`Run make check` says:\n\n    error: inside\n\n"), "{out}");
+        // Nor one it never closes, whose end isn't the next step's.
+        let next = "##[group]Run make clean\nshell: bash\n##[endgroup]";
+        let out = job_only(&step(&format!("##[group]Run tests\nerror: inside\n{EXIT}\n{next}"), "cleaned"));
         assert!(out.contains("\n`Run make check` says:\n\n    error: inside\n\n"), "{out}");
     }
 
