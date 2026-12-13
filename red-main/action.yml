@@ -1,0 +1,22 @@
+name: ci-verdict red-main
+description: After a red push to main, adds the merges it covers and the commands that find the broken one to the summary.
+branding:
+  icon: search
+  color: red
+inputs:
+  workflow:
+    description: The file name of the workflow to rerun jobs with. Empty means the one that runs this.
+  token:
+    description: 'Reads the runs, logs and pull requests. The job needs `actions: read` and `contents: read`.'
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - run: '"$GITHUB_ACTION_PATH/../scripts/install.sh"'
+      shell: bash
+    - run: '"$GITHUB_ACTION_PATH/../scripts/red-main.sh"'
+      shell: bash
+      env:
+        WORKFLOW: ${{ inputs.workflow }}
+        BRANCH: ${{ github.event.repository.default_branch }}
+        GH_TOKEN: ${{ inputs.token }}

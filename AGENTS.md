@@ -42,6 +42,8 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
+`scripts/binary.txt` pins the release that `action.yml` and `red-main/action.yml` install. Raise it after a release.
+
 ## Main is red
 
 The run's summary has the report of `ci-verdict main` (README): the merges since the last green push, the command that
