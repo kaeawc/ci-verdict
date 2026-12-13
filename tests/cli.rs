@@ -105,6 +105,15 @@ fn a_strict_config_refuses_a_file_without_a_rule() {
         assert!(err.contains("2 files have no rule") && err.ends_with(":\n- new/::error::a\n- new/b\n"), "{err}");
     }
 
+    // A changed file counts as much as a new one, its name can't start a line of its own, and the list has an end.
+    let many: Vec<String> = (0..101).map(|i| format!("z/{i}")).collect();
+    let mut files: Vec<(&str, Option<&str>)> = many.iter().map(|p| (p.as_str(), Some("x"))).collect();
+    files.extend([("new/b", Some("y")), ("new/c\n::error::d", Some("x"))]);
+    commit(&root, &files);
+    let (code, _, err) = plan(&[]);
+    assert!(code == Some(2) && err.contains("103 files have") && err.contains("\n- new/b\n- new/c\\n::error::d\n- z/0\n"), "{err}");
+    assert!(err.lines().count() == 102 && err.ends_with("\nand 3 more\n"), "{err}");
+
     // Without `strict` the same change runs everything.
     std::fs::write(root.join("loose.toml"), loose).expect("write");
     let (code, out, _) = plan(&["--config", "loose.toml"]);
@@ -121,6 +130,22 @@ fn a_strict_config_cannot_drop_the_rule_of_an_unchanged_file() {
     // Also from a subdirectory, where git may name paths from there.
     let (code, _, err) = ci_verdict_err(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml"]);
     assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
+    // It's the files of `--head` that count, not those checked out.
+    commit(&root, &[("docs/a.rs", None)]);
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD~2"]).0, Some(0));
+    let (code, _, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD~2", "--head", "HEAD^"]);
+    assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
+}
+
+#[test]
+fn a_subdirectory_sees_every_change_whatever_git_is_set_to_show() {
+    let root = repo("relative");
+    commit(&root, &[("docs/b", Some("x")), ("b.rs", Some("x"))]);
+    git(&root, &["config", "diff.relative", "true"]);
+    let (code, out) = ci_verdict(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"));
+    let (_, out) = ci_verdict(&root.join("docs"), &["plan", "--base", "HEAD^", "--config", "../ci-verdict.toml"]);
+    assert!(out.contains("b.rs changed"), "{out}");
 }
 
 /// Five commits, `c1` to `c5`, each adding a file. Returns their full ids, oldest first.

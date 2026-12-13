@@ -195,7 +195,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 /// `.gitmodules` says to ignore it.
 fn changed(base: &str, head: &str, more: &[&str]) -> anyhow::Result<Vec<String>> {
     let out = Command::new("git")
-        .args(["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"])
+        .args(["diff", "--name-only", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"])
         .args(more)
         .args(["--end-of-options", base, head, "--"])
         .output()
