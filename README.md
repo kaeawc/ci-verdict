@@ -1,3 +1,62 @@
 # ci-verdict
 
-Decides which CI checks a change needs, and whether they all passed.
+Decides which CI checks a change needs, and whether they all passed. It replaces two scripts every repository
+writes for itself: the one that looks at changed paths, and the one that turns many jobs into one required check.
+
+```console
+$ ci-verdict plan --base origin/main
+{"checks":{"rust":{"run":true,"why":"src/main.rs changed"},"web":{"run":false,"why":"no changed file needs it"}}}
+```
+
+## Install
+
+```bash
+cargo install --locked --git https://github.com/kaeawc/ci-verdict
+```
+
+## Use
+
+List the checks and the paths they cover in `ci-verdict.toml`:
+
+```toml
+full = [".github/**"]            # a change here runs every check
+nothing = ["docs/**", "*.md"]    # known to need no check
+
+[check.rust]
+paths = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+
+[check.web]
+paths = ["web/**"]
+
+[check.spelling]
+always = true
+```
+
+`plan` prints one line of JSON with a reason for each check. **In doubt, everything runs:** a changed file that
+nothing in the config covers turns on every check.
+
+`result` compares that plan with what the jobs did, prints a Markdown summary, and is the one check to require:
+
+```bash
+ci-verdict result --plan plan.json --needs needs.json >> "$GITHUB_STEP_SUMMARY"
+```
+
+`needs.json` is GitHub's `${{ toJSON(needs) }}`. Job ids must match the check names. A check that was planned but
+skipped is red, so a typo in a job's condition can't pass as green.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Planned, or green |
+| 1 | Red: a check failed, was cancelled, or was planned and didn't run |
+| 2 | Can't decide: a bad config, an unknown commit, a missing file |
+
+## Limits
+
+- It goes by path, and doesn't read the crate graph. Cover a crate's dependents in `paths`.
+- Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
+
+## License
+
+MIT or Apache-2.0, at your option.
