@@ -56,8 +56,8 @@ It prints the merges since that commit and, for each failed nextest test, the `g
 alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
-If a log shows no failed test, or stops before nextest's Summary, the command reruns the whole job and the report says
-why. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
+If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
+report says so and adds a command for the whole job. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
 
 ## Exit codes
 

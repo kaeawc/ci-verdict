@@ -48,12 +48,12 @@ impl Run {
     }
 }
 
-/// The line without ANSI codes (`gh run view` shows them as `^[[`), and without what GitHub puts in
+/// The line without carriage returns and ANSI codes (`gh run view` shows them as `^[[`), and without what GitHub puts in
 /// front of it: `job<TAB>step<TAB>` from `gh run view --log`, a byte order mark, and the timestamp.
 fn body(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
     // `gh run view` shows the escape character as `^[`.
-    let line = line.trim_end_matches('\r').replace("^[[", "\x1b[");
+    let line = line.replace('\r', "").replace("^[[", "\x1b[");
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
@@ -187,11 +187,16 @@ fn short(sha: &str) -> &str {
 }
 
 /// What one log says, as paragraphs, and the commands to run: one for each failed test, and one for
-/// the whole job if a run in it failed for another reason.
+/// the whole job if something else may have failed. A run that stopped early can hide a failure:
+/// nextest doesn't list a test that was waiting for its retry.
 fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String> {
     let runs = runs(text)?;
     let mut notes = Vec::new();
-    if runs.is_empty() {
+    // Doctests, most often. nextest indents what a test prints, so this isn't from one of its tests.
+    let cargo_test_failed = text.lines().any(|line| body(line).starts_with("test result: FAILED"));
+    if cargo_test_failed {
+        notes.push("`cargo test` failed in this log. Its tests aren't listed here.".to_owned());
+    } else if runs.is_empty() {
         notes.push("No test result was found in this log: the job failed before or outside the tests.".to_owned());
     }
     for run in runs.iter().filter(|run| !run.is_complete()) {
@@ -206,7 +211,7 @@ fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String>
     if commands.is_empty() && notes.is_empty() {
         notes.push("The tests passed in this log, so the job failed outside them.".to_owned());
     }
-    if commands.is_empty() || runs.iter().any(|run| run.failed.is_empty() && !run.is_complete()) {
+    if commands.is_empty() || cargo_test_failed || runs.iter().any(|run| !run.is_complete()) {
         commands.push(job.to_owned());
     }
     Ok((notes, commands))
@@ -280,6 +285,8 @@ mod tests {
     const STRESS: &str = include_str!("../tests/fixtures/nextest-stress.ansi.txt");
     const SETUP_FAILED: &str = include_str!("../tests/fixtures/nextest-setup-failed.ansi.txt");
     const NO_TESTS: &str = include_str!("../tests/fixtures/nextest-no-tests.ansi.txt");
+    const RETRY_CANCELLED: &str = include_str!("../tests/fixtures/nextest-retry-cancelled.plain.txt");
+    const AND_DOCTEST: &str = include_str!("../tests/fixtures/nextest-and-doctest.plain.txt");
 
     const BASE: &str = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e";
 
@@ -476,6 +483,37 @@ mod tests {
             let out = job_only(text);
             assert!(out.contains(&format!("{ran} tests ran")) && !out.contains("The tests passed"), "{ran}: {out}");
         }
+    }
+
+    /// `retried` failed once and was waiting for its retry when another test's failure stopped the
+    /// run. nextest neither counts nor lists it.
+    #[test]
+    fn a_run_that_stopped_early_reruns_the_whole_job_too() {
+        assert_eq!(names(RETRY_CANCELLED), ["fx::cli stops_the_run"]);
+        let out = report_of(RETRY_CANCELLED).expect("report");
+        assert!(out.contains("2 of 3 tests ran"), "{out}");
+        assert_eq!(out.matches("gh workflow run").count(), 2, "the test and the job: {out}");
+    }
+
+    #[test]
+    fn a_cargo_test_failure_reruns_the_whole_job() {
+        // nextest fails, then a doctest does.
+        assert_eq!(names(AND_DOCTEST), ["fx::cli stops_the_run"]);
+        let doctest = AND_DOCTEST.split_once("   Doc-tests fx").expect("doctests").1;
+        for (text, commands) in [(AND_DOCTEST, 2), (&(synthetic(0, &[]) + doctest), 1), (doctest, 1)] {
+            let out = report_of(text).expect("report");
+            assert!(out.contains("`cargo test` failed"), "{out}");
+            assert!(!out.contains("The tests passed") && !out.contains("No test result"), "{out}");
+            assert_eq!(out.matches("gh workflow run").count(), commands, "{out}");
+        }
+        // nextest indents what a test prints, and that says `test result: FAILED` too.
+        assert!(!report_of(&AND_DOCTEST.replace(doctest, "")).expect("report").contains("`cargo test` failed"));
+    }
+
+    #[test]
+    fn carriage_returns_change_nothing() {
+        let terminal = format!("\r{}", PLAIN.replace('\n', "\r\n\r"));
+        assert_eq!(names(&terminal), names(PLAIN));
     }
 
     #[test]
