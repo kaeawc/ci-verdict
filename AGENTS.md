@@ -38,8 +38,8 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Main is red
 
-The run summary lists the merges it covers. Run the failed test alone at a commit in that range
-until you find the one that broke it, then fix forward:
+`ci-verdict main` (README) lists the merges since the last green commit and prints the command that reruns each failed
+test at the middle one. Repeat until one merge is left, then fix forward. By hand:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
@@ -48,3 +48,13 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ## Next
 
 1. Run beside rust-build's `changes.sh` and `result.sh` until they agree, then replace them.
+
+## Measured, and not worth building
+
+On rust-build's CI, 2026-12-12. Measure again before taking one up.
+
+- A cache of verdicts by a job's inputs (rust-build#105): if only main records, it saves 0.1 s of a pull request's 63 s
+  wait on average; if every run does, 1.6 s. Of 116 follow-up pushes, 97 changed a Rust input. `deny` can never be in it:
+  the same files failed later, on a new advisory.
+- A rule on what a changed file contains, to run loom less: 23 of 77 merges would run it for nothing, at 2 to 3 s each.
+- Speed as the reason to replace `changes.sh`: it takes 26 to 39 ms on a normal change, less than downloading this tool.
