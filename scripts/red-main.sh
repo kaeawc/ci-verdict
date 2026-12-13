@@ -2,15 +2,20 @@
 # After a red push to main: what `ci-verdict main` says about it, added to the run's summary. It needs the last push
 # that was green, the log of each failed job, the history in between, and how the merges passed on their pull requests.
 #
-# Env: REPO, SHA, RUN_ID, WORKFLOW (file name), GH_TOKEN; GITHUB_STEP_SUMMARY when set. `ci-verdict` is on PATH.
+# Env: GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_RUN_ID, GITHUB_WORKFLOW_REF, GH_TOKEN; WORKFLOW (a file name) for another
+# workflow than the running one; GITHUB_STEP_SUMMARY when set. `ci-verdict` is on PATH.
 set -euo pipefail
+
+REPO=$GITHUB_REPOSITORY SHA=$GITHUB_SHA RUN_ID=$GITHUB_RUN_ID
+# owner/repo/.github/workflows/ci.yml@refs/heads/main
+WORKFLOW=${WORKFLOW:-$(basename "${GITHUB_WORKFLOW_REF%%@*}")}
 
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
-# The failed jobs. One that ran out of time may count as cancelled.
+# The failed jobs. One that ran out of time may count as cancelled. The job that runs this has no conclusion yet.
 gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | select(.name != "ci") | "\(.id) \(.name)"' >"$dir/jobs"
+  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | "\(.id) \(.name)"' >"$dir/jobs"
 args=()
 while read -r id job; do
   # Not `gh run view`: this run isn't over. An older gh has no such flag, and needs none.

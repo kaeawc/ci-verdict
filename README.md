@@ -18,6 +18,12 @@ cargo install --locked ci-verdict    # from source
 Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
 (x86-64 and arm64, static) and macOS (arm64), with a `.sha256` next to each.
 
+In GitHub Actions, one step puts the released binary on the PATH, with its checksum checked:
+
+```yaml
+- uses: kaeawc/ci-verdict@<full commit id>
+```
+
 ## Use
 
 List the checks and the paths they cover in `ci-verdict.toml`:
@@ -132,6 +138,25 @@ its steps counts as passed, and a stacked pull request may have been tested with
 If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
 report says so and adds a command for the whole job. If no test is listed, it shows what each
 step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
+
+In GitHub Actions, one step does all of this and adds the report to the run's summary. Put it last in a job that needs
+the others:
+
+```yaml
+ci:
+  if: always()
+  needs: [rust, policy]
+  runs-on: ubuntu-latest
+  permissions:
+    contents: read
+    actions: read
+  steps:
+    # ... the step that fails if a job it needs did
+    - if: failure() && github.event_name == 'push'
+      uses: kaeawc/ci-verdict/red-main@<full commit id>
+```
+
+It compares with the newest green push to `main`. Nothing is downloaded while main is green.
 
 ## Exit codes
 
