@@ -54,8 +54,6 @@ impl Settings {
 const MAX_CONFIG: usize = 64 * 1024;
 /// Patterns and checks in a config.
 const MAX_ENTRIES: usize = 1000;
-/// Alternatives in alternatives, `{a,{b,c}}`. Each level is one more call on the stack.
-const MAX_NESTING: usize = 8;
 /// Paths of one change, in bytes.
 const MAX_CHANGED: usize = 1024 * 1024;
 /// The bytes of the paths times those of the patterns. A pattern like `*a????????` has too many states for a table, and then
@@ -223,34 +221,20 @@ fn shown(path: &str) -> String {
     }
 }
 
-/// Refuses what would take long to compile, or too much stack. Returns how many bytes of paths to look at.
+/// Refuses what would take long to compile. Returns how many bytes of paths to look at.
 fn limit(settings: &Settings) -> Result<usize, Error> {
     if settings.check.is_empty() {
         return Err(Error("no checks".into()));
     }
     let checks = settings.check.values();
-    let patterns = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().map(|c| &c.paths)).flatten();
-    let texts = || patterns().chain(settings.check.keys()).chain(checks.clone().flat_map(|c| &c.crates));
+    let lists = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().flat_map(|c| [&c.paths, &c.crates]));
+    let texts = || lists().flatten().chain(settings.check.keys());
     if texts().count() > MAX_ENTRIES {
         return Err(Error(format!("more than {MAX_ENTRIES} checks, patterns and crates")));
     }
     let size = texts().map(String::len).sum::<usize>();
     if size > MAX_CONFIG {
         return Err(Error(format!("the patterns and names have more than {MAX_CONFIG} bytes")));
-    }
-    for pattern in patterns() {
-        // Escaped ones count too, which is only stricter.
-        let mut depth = 0_usize;
-        for byte in pattern.bytes() {
-            match byte {
-                b'{' => depth += 1,
-                b'}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            if depth > MAX_NESTING {
-                return Err(Error(format!("`{}`: more than {MAX_NESTING} `{{` in each other", shown(pattern))));
-            }
-        }
     }
     Ok(MAX_CHANGED.min(MAX_STEPS / size.max(1)))
 }

@@ -86,17 +86,15 @@ fn a_config_that_costs_too_much_is_refused() {
     };
     assert!(refused(with(vec!["a".into(); 1000])).contains("more than 1000"));
     assert!(refused(with(vec!["a".repeat(70_000)])).contains("bytes"));
-    // Each level is a call in the parser: without the limit, this ends the process.
-    assert!(refused(with(vec!["{".repeat(60_000)])).contains("in each other"));
-    let nested = |n: usize| format!("{}a{}", "{".repeat(n), "}".repeat(n));
-    assert!(Config::new(with(vec![nested(8), "{a,b}".repeat(20)])).is_ok() && Config::new(with(vec![nested(9)])).is_err());
+    // A parser that calls itself for each of these would end the process.
+    assert!(refused(with(vec!["{".repeat(60_000)])).contains("nested"));
+    assert!(refused(with(vec![format!("{}a{}", "{".repeat(30_000), "}".repeat(30_000))])).contains("nested"));
     assert!(Config::parse(&format!("check = {}", "[".repeat(100_000))).is_err());
     assert!(Config::parse(&format!("check.{}b = 1", "a.".repeat(100_000))).is_err());
 }
 
-/// The slowest patterns there are, against as many bytes of paths as it takes.
 #[test]
-fn the_worst_that_is_accepted_ends() {
+fn a_slow_pattern_does_not_meet_a_long_path() {
     for pattern in [format!("*a{}", "?".repeat(60_000)), "*a".repeat(30_000)] {
         let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
         settings.full = vec![pattern];
@@ -105,7 +103,7 @@ fn the_worst_that_is_accepted_ends() {
         let start = Instant::now();
         assert!(!config.plan(&[path(8_000)]).checks["a"].run, "8 kB are looked at");
         assert!(config.plan(&[path(200_000)]).checks["a"].run, "200 kB are not");
-        // A few seconds in a debug build on a busy machine. Without the limit it is minutes.
+        // Without the limit it is minutes, also in a release build.
         assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
     }
 }
