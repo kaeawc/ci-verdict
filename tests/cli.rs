@@ -1019,7 +1019,7 @@ fn sources_outside_the_folder_of_their_crate_count() {
     write(&root, "common/lone/lib.rs", "");
     let ext = "[package]\nname = 'ext'\nversion = '0.1.0'\nbuild = '../../common/ext/build.rs'\n[[bin]]\nname = 'ext'\npath = '../../common/bin/a.rs'\n\
         [target.'cfg(windows)'.dependencies]\nmetadata = { path = '../regex2' }\n[dev-dependencies]\nunused = { path = '../unused' }\n\
-        [package.metadata.tool]\npath = '../broken'\n";
+        [package.metadata.tool]\npath = '../broken'\n[workspace.metadata.tool]\npath = '../broken'\n";
     write(&root, "vendor/ext/Cargo.toml", ext);
     write(&root, "vendor/broken/Cargo.toml", "name = {{name}}");
     write(&root, "vendor/regex2/Cargo.toml", "[package]\nname = 'metadata'\nversion = '0.1.0'\nbuild = ['../../common/two/a.inc']\n");
@@ -1176,7 +1176,7 @@ fn the_toolchain_of_the_repository_is_asked_last() {
 fn a_manifest_that_git_has_and_the_checkout_lacks_is_an_error() {
     let refused = |root: &Path| {
         let (code, out, err) = ci_verdict_err(root, &["plan", "--base", "HEAD"]);
-        assert!(code == Some(2) && out.is_empty() && err.contains("git has it, but the checkout doesn't"), "{err}");
+        assert!(code == Some(2) && out.is_empty() && err.contains("but the checkout doesn't"), "{err}");
     };
     // Sparse: a dependency's manifest, then cargo's settings, which could name patches.
     let root = workspace("crates_sparse", "nothing = ['**']\n[check.app]\ncrates = ['app']\n");
@@ -1195,6 +1195,18 @@ fn a_manifest_that_git_has_and_the_checkout_lacks_is_an_error() {
     git(&root, &["commit", "-qm", "three"]);
     std::fs::create_dir_all(root.join("vendor/ext")).expect("mkdir");
     refused(&root);
+    // A link into one.
+    #[cfg(unix)]
+    {
+        git(&root, &["rm", "-q", "--cached", "vendor/ext"]);
+        std::fs::remove_dir(root.join("vendor/ext")).expect("rmdir");
+        std::os::unix::fs::symlink("../sub/ext", root.join("vendor/ext")).expect("link");
+        git(&root, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,sub"]);
+        git(&root, &["add", "vendor/ext"]);
+        git(&root, &["commit", "-qm", "four"]);
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+        refused(&root);
+    }
 }
 
 #[cfg(unix)]
@@ -1217,4 +1229,33 @@ fn links_lead_to_what_they_point_to() {
     }
     let files = ["manifests/ext", "manifests/shared", "manifests/other"];
     assert_eq!(runs(&root, "app", &files), files[..2]);
+}
+
+/// A hook runs with `GIT_DIR` set, and git then takes the folder it starts in for the top.
+#[test]
+fn a_workspace_below_the_top_works_in_a_hook() {
+    let root = workspace("crates_hook", "");
+    let rust = root.join("rust");
+    std::fs::create_dir(&rust).expect("mkdir");
+    for name in ["Cargo.toml", "crates", "vendor"] {
+        std::fs::rename(root.join(name), rust.join(name)).expect("move");
+    }
+    write(&root, "rust/ci-verdict.toml", "nothing = ['**']\n[check.app]\ncrates = ['app']\n");
+    write(&root, ".cargo/config.toml", "");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "below"]);
+    let plan = || {
+        let args = ["plan", "--config", "rust/ci-verdict.toml", "--base", "HEAD"];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(args).current_dir(&root).env("GIT_DIR", root.join(".git")).env_remove("GITHUB_OUTPUT");
+        let out = command.output().expect("run ci-verdict");
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert_eq!(plan(), (Some(0), String::new()));
+    write(&root, "rust/.cargo/config.toml", "");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "settings"]);
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/*", "!/rust/.cargo/"]);
+    let (code, err) = plan();
+    assert!(code == Some(2) && err.contains("rust/.cargo/config.toml: git has it"), "{err}");
 }
