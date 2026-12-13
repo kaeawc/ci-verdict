@@ -18,7 +18,7 @@ expected=$(awk -v target="$target" '$2 == target { print $1 }' "$pins")
 
 dir=$(mktemp -d "$RUNNER_TEMP/ci-verdict-XXXXXX")
 curl -fsSL --retry 3 --max-time 60 -o "$dir/archive" \
-  "https://github.com/kaeawc/ci-verdict/releases/download/v$version/ci-verdict-$target-v$version.tar.gz"
+  "https://github.com/tinkworks/ci-verdict/releases/download/v$version/ci-verdict-$target-v$version.tar.gz"
 # macOS has no sha256sum, and a small container no shasum.
 if command -v sha256sum >/dev/null; then actual=$(sha256sum "$dir/archive"); else actual=$(shasum -a 256 "$dir/archive"); fi
 if [[ "${actual%% *}" != "$expected" ]]; then

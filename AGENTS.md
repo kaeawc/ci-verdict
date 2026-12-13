@@ -54,7 +54,7 @@ The run's summary has the report of `ci-verdict main` (README): the merges since
 reruns the failed job on that commit, and the one that reruns each failed test at the middle merge. Repeat until one
 merge is left, then fix forward.
 
-If the test fails on your machine too, [one-unit](https://github.com/kaeawc/one-unit) finds the merge with one command, and
+If the test fails on your machine too, [one-unit](https://github.com/tinkworks/one-unit) finds the merge with one command, and
 leaves the checkout alone. Name the test as nextest prints it:
 
 ```bash
