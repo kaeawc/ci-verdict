@@ -79,13 +79,15 @@ in NUL. An empty list runs everything. With a strict config, a file that is gone
 is still staged.
 
 To see what each file needs on its own, add `--each`. It prints a line for each path, with the plan as if only that file
-had changed:
+had changed. Run `git ls-files` at the top of the repository here too:
 
 ```console
 $ git ls-files -z | ci-verdict plan --paths - --each
 {"path":"README.md","checks":{"rust":{"run":false,"why":"no changed file needs it"}}}
 {"path":"src/main.rs","checks":{"rust":{"run":true,"why":"src/main.rs changed"}}}
 ```
+
+With a strict config, one file without a rule is exit 2 and no lines. The message names all such files.
 
 Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
 check name that isn't letters, digits, `_` and `-` is exit 2, never `false`.

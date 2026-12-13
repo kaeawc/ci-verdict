@@ -258,6 +258,8 @@ fn a_strict_config_judges_a_list_of_paths_too() {
     };
     assert_eq!(last("a.rs\n"), (Some(0), vec![]));
     assert_eq!(last("a.rs\nnew\n"), (Some(2), vec!["- new".into()]), "git doesn't know this file yet");
+    let (code, out, err) = plan_paths(&root, "a.rs\nnew\n", &["--each"], None);
+    assert!(code == Some(2) && out.is_empty() && err.ends_with("- new\n"), "{out}{err}");
     assert_eq!(last("gone\n"), (Some(0), vec![]));
     assert_eq!(last("ci-verdict.toml\n"), (Some(2), vec!["- docs/a.rs".into()]), "a file that didn't change");
     assert_eq!(last("ci-verdict.toml\nnew\n"), (Some(2), vec!["- docs/a.rs".into(), "- new".into()]));
