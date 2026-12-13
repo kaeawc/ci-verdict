@@ -24,7 +24,8 @@ git clone --quiet --bare "https://github.com/$REPO" "$dir/repo"
 
 # The newest green push before this one. A rerun of an old run may find newer ones.
 base=""
-for sha in $(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[].head_sha'); do
+greens=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW/runs?branch=main&event=push&status=success&per_page=100" --jq '.workflow_runs[].head_sha')
+for sha in $greens; do
   if [[ "$sha" != "$SHA" ]] && git -C "$dir/repo" merge-base --is-ancestor "$sha" "$SHA"; then base=$sha; break; fi
 done
 [[ -n "$base" ]] || { echo "::warning::no green push to main to compare with"; exit 0; }
