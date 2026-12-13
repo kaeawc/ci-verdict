@@ -319,10 +319,13 @@ fn in_name(c: char) -> bool {
 /// The name of the function that a line of Rust defines.
 fn defined(line: &str) -> Option<&str> {
     let (before, after) = line.split_once("fn ")?;
-    let may_precede = |word: &str| {
-        matches!(word, "pub" | "async" | "const" | "unsafe" | "extern") || ["pub(", "#[", "\""].iter().any(|start| word.starts_with(start))
+    let mut last = "";
+    let mut qualifies = |word| {
+        // `extern "C"`. Any other quote starts a string.
+        let abi = std::mem::replace(&mut last, word) == "extern" && word.starts_with('"');
+        abi || matches!(word, "pub" | "async" | "const" | "unsafe" | "extern") || word.starts_with("pub(") || word.starts_with("#[")
     };
-    if !(before.is_empty() || before.ends_with(char::is_whitespace)) || !before.split_whitespace().all(may_precede) {
+    if !(before.is_empty() || before.ends_with(char::is_whitespace)) || !before.split_whitespace().all(&mut qualifies) {
         return None;
     }
     let after = after.trim_start();
@@ -869,6 +872,9 @@ mod tests {
             "// fn x() was removed",
             "/// fn x()",
             "let s = \"fn x()\";",
+            "\"pub fn x()\",",
+            "\"#[test] fn x() {}\",",
+            "\" fn x()",
             "my_fn x()",
             "see fn x()",
             "fn x",

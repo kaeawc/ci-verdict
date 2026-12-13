@@ -91,7 +91,7 @@ ci-verdict main --base <last green sha> --log rust=rust.log --prs prs.json
 ```
 
 Each merge then says what the failed job did on its pull request, and names the other merges that run can't have had, and
-the one that added the failed test if that came later. There
+the one that added a function with the name of the failed test if that came later. There
 can be more, because a rerun keeps the main of the first run. JOB must be the name of a check. A job that passed by skipping
 its steps counts as passed, and a stacked pull request may have been tested with the commits of one that is named.
 
