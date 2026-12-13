@@ -8,14 +8,14 @@ set -euo pipefail
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
-# The jobs of this attempt. A cancelled one has nothing to say.
+# The failed jobs. One that ran out of time may count as cancelled.
 gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | select(.name != "ci") | "\(.id) \(.name)"' >"$dir/jobs"
+  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | select(.name != "ci") | "\(.id) \(.name)"' >"$dir/jobs"
 args=()
 while read -r id job; do
   # Not `gh run view`: this run isn't over. An older gh has no such flag, and needs none.
   gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" >"$dir/$id.log" ||
-    gh api "repos/$REPO/actions/jobs/$id/logs" >"$dir/$id.log"
+    gh api "repos/$REPO/actions/jobs/$id/logs" >"$dir/$id.log" || { echo "::warning::no log of $job"; continue; }
   args+=(--log "$job=$dir/$id.log")
 done <"$dir/jobs"
 ((${#args[@]})) || { echo "::warning::no failed job has a log"; exit 0; }

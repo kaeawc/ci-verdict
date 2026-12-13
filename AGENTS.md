@@ -44,8 +44,9 @@ Merging a version change publishes it, so it needs the owner's yes first, unless
 
 ## Main is red
 
-The run's summary has the report of `ci-verdict main` (README) already, unless `scripts/red-main.sh` failed. It lists the merges since the last green commit, and prints the command that reruns the failed job
-on that commit and the one that reruns each failed test at the middle merge. Repeat until one merge is left, then fix forward. By hand:
+The run's summary has the report of `ci-verdict main` (README): the merges since the last green push, the command that
+reruns the failed job on that commit, and the one that reruns each failed test at the middle merge. Repeat until one
+merge is left, then fix forward. By hand:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
