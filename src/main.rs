@@ -91,9 +91,10 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             } else {
                 let base = base.context("give --base or --all")?;
                 let changed = changed(&base, head.as_deref().unwrap_or("HEAD"))?;
-                let own = in_repository(&path)?;
+                let own = in_work_tree(&path)?;
                 // A change that narrows the config must not be judged by the narrowed one.
-                match changed.iter().find(|p| own.contains(p)) {
+                // A submodule or a linked directory changes under its own name, not the config's.
+                match changed.iter().find(|p| own.iter().any(|own| own.starts_with(p))) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
                     None => config.plan(&changed),
                 }
@@ -164,16 +165,20 @@ fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
 }
 
-/// `file` as `changed` would name it, and what it points to if it's a link. Empty outside the repository.
-fn in_repository(file: &Path) -> anyhow::Result<Vec<String>> {
+/// `file` as `changed` would name it: as given, with its directory resolved, and what it points to if it's a link. Empty
+/// when it isn't in the work tree: elsewhere, a pipe, or a repository without one.
+fn in_work_tree(file: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if git(&["rev-parse", "--is-inside-work-tree"])?.stdout == b"false\n" {
+        return Ok(Vec::new());
+    }
     let out = git(&["rev-parse", "--show-toplevel"])?;
     ensure!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let real = |p: &Path| p.canonicalize().with_context(|| format!("resolve {}", p.display()));
-    let root = real(Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')))?;
+    let root = Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')).canonicalize().context("resolve the work tree")?;
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let named = real(dir)?.join(file.file_name().unwrap_or_default());
-    let inside = |p: PathBuf| p.strip_prefix(&root).ok().map(|p| p.to_string_lossy().into_owned());
-    Ok([named, real(file)?].into_iter().filter_map(inside).collect())
+    let resolved = dir.canonicalize().map(|dir| dir.join(file.file_name().unwrap_or_default()));
+    // On Linux a pipe resolves to a path that doesn't exist.
+    let names = [std::path::absolute(file), resolved, file.canonicalize()];
+    Ok(names.into_iter().flatten().filter_map(|p| p.strip_prefix(&root).ok().map(Path::to_owned)).collect())
 }
 
 /// `JOB=FILE`, with the file read.

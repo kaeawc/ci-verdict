@@ -378,3 +378,54 @@ fn a_change_to_the_config_runs_everything() {
         assert_eq!(json(&root, config)["checks"]["rust"]["run"], false, "{config}");
     }
 }
+
+#[test]
+fn a_config_in_a_changed_submodule_or_linked_directory_runs_everything() {
+    let root = files_repo("config_within", &[]);
+    let narrowed = CHECKS.replace("'docs/**'", "'docs/**', 'shared', 'cfg', 'one/**', 'two/**'");
+    for dir in ["shared", "one", "two"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        std::fs::write(root.join(dir).join("ci.toml"), &narrowed).expect("write");
+    }
+    let link = |to: &str| {
+        let _ = std::fs::remove_file(root.join("cfg"));
+        std::os::unix::fs::symlink(to, root.join("cfg")).expect("link");
+        git(&root, &["add", "cfg"]);
+    };
+    let submodule = |digit: &str| {
+        git(&root, &["update-index", "--add", "--cacheinfo", &format!("160000,{},shared", digit.repeat(40))]);
+        git(&root, &["commit", "-qm", "change"]);
+    };
+    git(&root, &["add", "one", "two"]);
+    link("one");
+    submodule("1");
+    let check = |config: &str| ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust", "--config", config]);
+    let want = |path: &str| {
+        (Some(0), "rust=true\n".to_owned(), format!("ci-verdict: rust: {path} changed, and it decides the plan, so everything runs\n"))
+    };
+    submodule("2");
+    assert_eq!(check("shared/ci.toml"), want("shared"));
+    link("two");
+    git(&root, &["commit", "-qm", "link"]);
+    assert_eq!(check("cfg/ci.toml"), want("cfg"));
+}
+
+#[test]
+fn a_config_can_come_through_a_pipe_or_to_a_bare_repository() {
+    let root = files_repo("config_pipe", &["docs/x.md"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(["plan", "--base", "HEAD^", "--check", "rust", "--config", "/dev/stdin"])
+        .current_dir(&root)
+        .env_remove("GITHUB_OUTPUT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run ci-verdict");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), CHECKS.as_bytes()).expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stdout)), (Some(0), "rust=false\n"), "{out:?}");
+    let config = root.join("ci-verdict.toml");
+    let args = ["plan", "--base", "HEAD^", "--check", "rust", "--config", config.to_str().expect("path")];
+    assert_eq!(ci_verdict(&root.join(".git"), &args), (Some(0), "rust=false\n".into()));
+}
