@@ -78,16 +78,11 @@ impl Graph {
             for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo"] {
                 self.shared.insert(folder.join(name));
             }
-            let settings = ["Cargo.toml", ".cargo/config.toml", ".cargo/config"];
-            // Asked by name, so that the answer is short. In a submodule, they came with the manifest.
-            let tracked = git(&[&["--literal-pathspecs", "ls-files", "-z", "--"], &settings[..]].concat(), folder)?;
-            for name in settings {
+            for name in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"] {
                 let Some(table) = table(&folder.join(name))? else {
-                    ensure!(
-                        !tracked.split('\0').any(|t| t == name),
-                        "{}: git has it, but the checkout doesn't",
-                        folder.join(name).display()
-                    );
+                    // Cargo has read the folder, so only the name in it can be a link or be left out.
+                    let first = name.split('/').next().unwrap_or(name);
+                    self.not_left_out(&folder.join(name), Some(&folder.join(first)))?;
                     continue;
                 };
                 ensure!(!table.contains_key("include"), "{}: with `crates`, `include` isn't supported", folder.join(name).display());
@@ -104,18 +99,18 @@ impl Graph {
         Ok(names)
     }
 
-    /// An error if git has this file, or a submodule where it would be. Then what it says is unknown, and not gone.
-    fn not_left_out(&self, file: &Path) -> anyhow::Result<()> {
+    /// An error if git has this missing file, or a link or submodule where it would be. Then what it says is unknown, and not
+    /// gone. `below` keeps git's answer short.
+    fn not_left_out(&self, file: &Path, below: Option<&Path>) -> anyhow::Result<()> {
         let Ok(path) = file.strip_prefix(&self.top) else { return Ok(()) };
-        for entry in git(&["ls-files", "-s", "-z"], &self.top)?.split_terminator('\0') {
-            let (about, name) = entry.split_once('\t').context("git ls-files: no tab")?;
-            let left_out = Path::new(name) == path || (about.starts_with("160000 ") && path.starts_with(name));
-            ensure!(
-                !left_out,
-                "{}: git has it, but the checkout doesn't (`crates` needs every manifest, also in submodules)",
-                path.display()
-            );
-        }
+        // From the top: with GIT_DIR set, git takes the folder it starts in for that.
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+        args.extend(below.and_then(|b| b.strip_prefix(&self.top).ok()?.to_str()));
+        ensure!(
+            !git(&args, &self.top)?.split_terminator('\0').any(|name| path.starts_with(name)),
+            "{}: git has it, or a link or submodule that leads there, but the checkout doesn't. `crates` needs every manifest",
+            path.display()
+        );
         Ok(())
     }
 
@@ -160,7 +155,7 @@ impl Graph {
                     Some(_) => _ = self.load(&manifest)?,
                     // It was taken away. Cargo will say so, if the check runs.
                     None => {
-                        self.not_left_out(&manifest)?;
+                        self.not_left_out(&manifest, None)?;
                         found.insert(folder);
                         continue;
                     }
@@ -245,7 +240,7 @@ fn paths<'a>(name: &str, table: &'a toml::Table) -> Vec<&'a str> {
             // Cargo builds these of the crates it tests only.
             toml::Value::Table(_) if key == "dev-dependencies" || key == "dev_dependencies" => {}
             // For other tools.
-            toml::Value::Table(_) if name == "package" && key == "metadata" => {}
+            toml::Value::Table(_) if (name == "package" || name == "workspace") && key == "metadata" => {}
             toml::Value::Table(table) => found.extend(paths(key, table)),
             toml::Value::Array(values) if key == "build" => found.extend(values.iter().filter_map(toml::Value::as_str)),
             toml::Value::Array(values) => found.extend(values.iter().filter_map(toml::Value::as_table).flat_map(|t| paths(key, t))),
