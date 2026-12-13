@@ -36,20 +36,9 @@ struct Target {
     src_path: PathBuf,
 }
 
-/// Paths from the top of the repository, each with all that is below it.
-#[derive(Default)]
-pub(crate) struct Folders(BTreeSet<PathBuf>);
-
-impl Folders {
-    pub(crate) fn have(&self, path: &str) -> bool {
-        // A submodule changes under its own name, not that of a folder in it.
-        self.0.iter().any(|f| Path::new(path).starts_with(f) || f.starts_with(path))
-    }
-}
-
 /// The packages of the workspace at `root/Cargo.toml`, and others as dependencies lead to them.
-pub(crate) struct Graph<'a> {
-    top: &'a Path,
+pub(crate) struct Graph {
+    top: PathBuf,
     members: BTreeMap<String, PathBuf>,
     packages: BTreeMap<PathBuf, Package>,
     /// What every crate builds from: manifests, lockfiles, the toolchain, cargo's settings.
@@ -58,9 +47,9 @@ pub(crate) struct Graph<'a> {
     patches: BTreeSet<PathBuf>,
 }
 
-impl<'a> Graph<'a> {
+impl Graph {
     /// `top` is the top of the repository, and `root` a folder in it.
-    pub(crate) fn read(top: &'a Path, root: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn read(top: PathBuf, root: &Path) -> anyhow::Result<Self> {
         let (members, packages, shared, patches) = Default::default();
         let mut graph = Self { top, members, packages, shared, patches };
         let names = graph.load(&root.join("Cargo.toml"))?;
@@ -77,15 +66,15 @@ impl<'a> Graph<'a> {
         };
         // Outside the repository first: inside, rustup may install the toolchain that the repository pins. That is only
         // worth the wait if the one at hand is too old for the manifest.
-        let mut out = cargo(self.top.ancestors().last().unwrap_or(self.top))?;
+        let mut out = cargo(self.top.ancestors().last().unwrap_or(&self.top))?;
         if !out.status.success() {
             let first = out.stderr;
-            out = cargo(self.top)?;
+            out = cargo(&self.top)?;
             let errors = [&first, &out.stderr].map(|e| String::from_utf8_lossy(e).trim().to_owned());
             ensure!(out.status.success(), "cargo metadata: {}\nin the repository: {}", errors[0], errors[1]);
         }
         let metadata: Metadata = serde_json::from_slice(&out.stdout).context("read cargo metadata")?;
-        for folder in metadata.workspace_root.ancestors().take_while(|f| f.starts_with(self.top)) {
+        for folder in metadata.workspace_root.ancestors().take_while(|f| f.starts_with(&self.top)) {
             for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo"] {
                 self.shared.insert(folder.join(name));
             }
@@ -105,8 +94,8 @@ impl<'a> Graph<'a> {
         Ok(names)
     }
 
-    /// Everything that `crates` and their tests build from.
-    pub(crate) fn folders(&mut self, crates: &[String]) -> anyhow::Result<Folders> {
+    /// Everything that `crates` and their tests build from, as paths from the top.
+    pub(crate) fn folders(&mut self, crates: &[String]) -> anyhow::Result<Vec<PathBuf>> {
         let mut todo = Vec::new();
         for name in crates {
             let folder = self.members.get(name).with_context(|| {
@@ -162,7 +151,7 @@ impl<'a> Graph<'a> {
                 let path = normal(&target.src_path);
                 if folder == self.top || !path.starts_with(&folder) {
                     // A build script at the top is usual, and has no modules beside it.
-                    let alone = target.kind.iter().any(|k| k == "custom-build") && path.parent() == Some(self.top);
+                    let alone = target.kind.iter().any(|k| k == "custom-build") && path.parent() == Some(&self.top);
                     found.insert(place(&path, !alone));
                 }
             }
@@ -173,7 +162,7 @@ impl<'a> Graph<'a> {
         found.extend(self.shared.iter().cloned());
         // A link changes where it leads to. What is outside the repository can't change in it.
         let real: Vec<PathBuf> = found.iter().filter_map(|f| f.canonicalize().ok()).collect();
-        Ok(Folders(found.iter().chain(&real).filter_map(|f| f.strip_prefix(self.top).ok()).map(Path::to_owned).collect()))
+        Ok(found.iter().chain(&real).filter_map(|f| f.strip_prefix(&self.top).ok()).map(Path::to_owned).collect())
     }
 }
 

@@ -1,44 +1,73 @@
 //! Which checks a set of changed paths needs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use anyhow::ensure;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::crates::Folders;
+use crate::Error;
 
-#[derive(Deserialize)]
+/// What a config says, before it is checked. [`Config::new`] takes it.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
-    /// Paths that need every check.
+#[non_exhaustive]
+pub struct Settings {
+    /// Paths that need every check. `*` stops at `/`, and `**` doesn't.
     #[serde(default)]
-    full: Vec<String>,
+    pub full: Vec<String>,
     /// Paths known to need no check beyond the ones that always run.
     #[serde(default)]
-    nothing: Vec<String>,
-    /// Refuse a file that no pattern covers, where otherwise every check would run.
+    pub nothing: Vec<String>,
+    /// Refuse a file that no pattern covers, where otherwise every check would run. [`Config::plan`] doesn't refuse
+    /// anything: ask [`Config::covers`].
     #[serde(default)]
-    strict: bool,
-    check: BTreeMap<String, CheckFile>,
+    pub strict: bool,
+    /// The checks by name.
+    pub check: BTreeMap<String, CheckSettings>,
 }
 
-#[derive(Deserialize)]
+/// When a check runs: always, or for the paths and crates it names.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CheckFile {
+#[non_exhaustive]
+pub struct CheckSettings {
+    /// For every change. Then `paths` and `crates` must be empty.
     #[serde(default)]
-    always: bool,
+    pub always: bool,
+    /// When one of these paths changed.
     #[serde(default)]
-    paths: Vec<String>,
-    /// These crates of the workspace, and the ones they build from.
+    pub paths: Vec<String>,
+    /// When one of these crates of the workspace changed, or one that they build from.
     #[serde(default)]
-    crates: Vec<String>,
+    pub crates: Vec<String>,
 }
 
+impl Settings {
+    /// Reads them from TOML, as in a `ci-verdict.toml`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        toml::from_str(text).map_err(|e| Error(e.to_string()))
+    }
+}
+
+/// Names and patterns of a whole config, in bytes. A large one takes long to compile.
+const MAX_CONFIG: usize = 64 * 1024;
+/// Patterns and checks in a config.
+const MAX_ENTRIES: usize = 1000;
+/// Alternatives in alternatives, `{a,{b,c}}`. Each level is one more call on the stack.
+const MAX_NESTING: usize = 8;
+/// Paths of one change, in bytes.
+const MAX_CHANGED: usize = 1024 * 1024;
+/// The bytes of the paths times those of the patterns. A pattern like `*a????????` has too many states for a table, and then
+/// each byte of a path costs a step for each byte of the patterns.
+const MAX_STEPS: usize = 500_000_000;
+/// How much of a path a reason shows, in characters.
+const MAX_SHOWN: usize = 200;
+
+#[derive(Debug)]
 struct Rule {
     always: bool,
     paths: GlobSet,
-    crates: Vec<String>,
     folders: Folders,
 }
 
@@ -48,67 +77,123 @@ impl Rule {
     }
 }
 
-pub(crate) struct Config {
+/// Paths from the top of the repository, each with all that is below it.
+#[derive(Debug, Default)]
+struct Folders(BTreeSet<PathBuf>);
+
+impl Folders {
+    fn have(&self, path: &str) -> bool {
+        // A submodule changes under its own name, not that of a folder in it.
+        self.0.iter().any(|f| Path::new(path).starts_with(f) || f.starts_with(path))
+    }
+}
+
+/// The rules that say which checks a path needs.
+#[derive(Debug)]
+pub struct Config {
     full: GlobSet,
     nothing: GlobSet,
-    pub(crate) strict: bool,
+    strict: bool,
     checks: BTreeMap<String, Rule>,
+    /// How many bytes of paths it looks at.
+    most: usize,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Plan {
-    pub(crate) checks: BTreeMap<String, Check>,
-}
-
+/// What each check has to do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Check {
-    pub(crate) run: bool,
-    pub(crate) why: String,
+#[non_exhaustive]
+pub struct Plan {
+    /// Every check of the config, by name.
+    pub checks: BTreeMap<String, Check>,
+}
+
+/// What a check has to do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Check {
+    /// Whether it has to run.
+    pub run: bool,
+    /// Why, for people. It can hold a path from the change.
+    pub why: String,
 }
 
 impl Config {
-    pub(crate) fn parse(text: &str) -> anyhow::Result<Self> {
-        let file: File = toml::from_str(text)?;
-        ensure!(!file.check.is_empty(), "no checks");
+    /// Checks the settings. A check that names crates is an error here: which folders they are is only known with a
+    /// checkout, see [`Config::with_crates`].
+    pub fn new(settings: Settings) -> Result<Self, Error> {
+        Self::with_crates(settings, |check, _| {
+            Err(Error(format!("check `{check}`: `crates` needs a checkout to find their folders in, and there is none")))
+        })
+    }
+
+    /// [`Config::new`] on TOML.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        Self::new(Settings::parse(text)?)
+    }
+
+    /// [`Config::new`], and `find` says for each check that names crates which folders and files it needs, from the top of
+    /// the repository. It is given the name of the check and the crates.
+    pub fn with_crates<E: From<Error>>(
+        settings: Settings,
+        mut find: impl FnMut(&str, &[String]) -> Result<Vec<PathBuf>, E>,
+    ) -> Result<Self, E> {
+        let most = limit(&settings)?;
         let mut checks = BTreeMap::new();
-        for (name, c) in file.check {
-            let listed = !c.paths.is_empty() || !c.crates.is_empty();
-            ensure!(c.always != listed, "check `{name}`: set either `paths`, `crates` or both, or `always = true`");
-            checks.insert(name, Rule { always: c.always, paths: globs(&c.paths)?, crates: c.crates, folders: Folders::default() });
+        for (name, c) in settings.check {
+            if c.always == (!c.paths.is_empty() || !c.crates.is_empty()) {
+                return Err(Error(format!("check `{name}`: set either `paths`, `crates` or both, or `always = true`")).into());
+            }
+            let folders = if c.crates.is_empty() { Vec::new() } else { find(&name, &c.crates)? };
+            checks.insert(name, Rule { always: c.always, paths: globs(&c.paths)?, folders: Folders(folders.into_iter().collect()) });
         }
-        Ok(Self { full: globs(&file.full)?, nothing: globs(&file.nothing)?, strict: file.strict, checks })
+        Ok(Self { full: globs(&settings.full)?, nothing: globs(&settings.nothing)?, strict: settings.strict, checks, most })
     }
 
-    /// The checks that name crates, whose folders have to be filled in before the first plan.
-    pub(crate) fn with_crates(&mut self) -> impl Iterator<Item = (&str, &[String], &mut Folders)> {
-        let named = self.checks.iter_mut().filter(|(_, rule)| !rule.crates.is_empty());
-        named.map(|(name, rule)| (name.as_str(), rule.crates.as_slice(), &mut rule.folders))
-    }
-
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+    /// The names of the checks, sorted.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
         self.checks.keys().map(String::as_str)
     }
 
+    /// Whether a file that no pattern covers is to be refused.
+    pub fn strict(&self) -> bool {
+        self.strict
+    }
+
     /// Every check runs, without looking at any path.
-    pub(crate) fn all(&self, why: &str) -> Plan {
+    pub fn all(&self, why: &str) -> Plan {
         Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
     }
 
-    /// Whether a pattern covers `path`. A check that always runs has none.
-    pub(crate) fn covers(&self, path: &str) -> bool {
-        self.full.is_match(path) || self.nothing.is_match(path) || self.checks.values().any(|rule| rule.is_match(path))
+    /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that is too long to look at.
+    pub fn covers(&self, path: &str) -> bool {
+        path.len() < self.most && (self.full.is_match(path) || self.known(path))
     }
 
-    pub(crate) fn plan(&self, changed: &[String]) -> Plan {
+    fn known(&self, path: &str) -> bool {
+        self.nothing.is_match(path) || self.checks.values().any(|rule| rule.is_match(path))
+    }
+
+    /// Which checks the change of these paths needs. They are from the top of the repository, with `/`, and both names of a
+    /// renamed file are in the list.
+    ///
+    /// In doubt everything runs: without any path, for a path that nothing covers, and for paths that are too long together.
+    /// That is 1 MB, and less for a config with more than 500 bytes of patterns and names: 100 kB for one with 5 kB.
+    pub fn plan(&self, changed: &[String]) -> Plan {
+        let mut size = 0_usize;
         // What forces everything: a path that asks for it, or one no entry knows.
         let everything = if changed.is_empty() {
             Some("no changed files found, so everything runs".to_owned())
+        } else if changed.iter().any(|p| {
+            size = size.saturating_add(p.len() + 1);
+            size > self.most
+        }) {
+            Some("the change has too many files to look at each, so everything runs".to_owned())
         } else if let Some(p) = changed.iter().find(|p| self.full.is_match(p)) {
-            Some(format!("{p} needs every check"))
+            Some(format!("{} needs every check", shown(p)))
         } else {
-            changed.iter().find(|p| !self.covers(p)).map(|p| format!("nothing in the config covers {p}, so everything runs"))
+            changed.iter().find(|p| !self.known(p)).map(|p| format!("nothing in the config covers {}, so everything runs", shown(p)))
         };
         let decide = |(name, rule): (&String, &Rule)| {
             let (run, why) = if let Some(why) = &everything {
@@ -116,7 +201,7 @@ impl Config {
             } else if rule.always {
                 (true, "always runs".into())
             } else if let Some(p) = changed.iter().find(|p| rule.is_match(p)) {
-                (true, format!("{p} changed"))
+                (true, format!("{} changed", shown(p)))
             } else {
                 (false, "no changed file needs it".into())
             };
@@ -126,13 +211,53 @@ impl Config {
     }
 }
 
+/// Each check repeats the path, so a long one is cut.
+fn shown(path: &str) -> String {
+    match path.char_indices().nth(MAX_SHOWN) {
+        Some((end, _)) => format!("{}…", &path[..end]),
+        None => path.to_owned(),
+    }
+}
+
+/// Refuses what would take long to compile, or too much stack. Returns how many bytes of paths to look at.
+fn limit(settings: &Settings) -> Result<usize, Error> {
+    if settings.check.is_empty() {
+        return Err(Error("no checks".into()));
+    }
+    let checks = settings.check.values();
+    let patterns = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().map(|c| &c.paths)).flatten();
+    let texts = || patterns().chain(settings.check.keys()).chain(checks.clone().flat_map(|c| &c.crates));
+    if texts().count() > MAX_ENTRIES {
+        return Err(Error(format!("more than {MAX_ENTRIES} checks, patterns and crates")));
+    }
+    let size = texts().map(String::len).sum::<usize>();
+    if size > MAX_CONFIG {
+        return Err(Error(format!("the patterns and names have more than {MAX_CONFIG} bytes")));
+    }
+    for pattern in patterns() {
+        // Escaped ones count too, which is only stricter.
+        let mut depth = 0_usize;
+        for byte in pattern.bytes() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > MAX_NESTING {
+                return Err(Error(format!("`{}`: more than {MAX_NESTING} `{{` in each other", shown(pattern))));
+            }
+        }
+    }
+    Ok(MAX_CHANGED.min(MAX_STEPS / size.max(1)))
+}
+
 /// `*` stops at `/`; `**` doesn't.
-fn globs(patterns: &[String]) -> anyhow::Result<GlobSet> {
+fn globs(patterns: &[String]) -> Result<GlobSet, Error> {
     let mut set = GlobSetBuilder::new();
     for p in patterns {
-        set.add(GlobBuilder::new(p).literal_separator(true).build()?);
+        set.add(GlobBuilder::new(p).literal_separator(true).build().map_err(|e| Error(e.to_string()))?);
     }
-    Ok(set.build()?)
+    set.build().map_err(|e| Error(e.to_string()))
 }
 
 #[cfg(test)]
@@ -175,7 +300,7 @@ mod tests {
         let config = Config::parse(CONFIG).unwrap();
         assert!([".github/workflows/ci.yml", "README.md", "docs/a/b", "a/b.rs", "Cargo.lock"].iter().all(|p| config.covers(p)));
         assert!(!config.covers("new/thing.bin") && !config.covers("docs"));
-        assert!(!config.strict && Config::parse(&format!("strict = true\n{CONFIG}")).unwrap().strict);
+        assert!(!config.strict() && Config::parse(&format!("strict = true\n{CONFIG}")).unwrap().strict());
     }
 
     #[test]
