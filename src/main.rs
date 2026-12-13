@@ -1,10 +1,8 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
 mod crates;
-mod plan;
 mod prs;
 mod red;
-mod result;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -15,7 +13,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 
-use plan::{Config, Plan};
+use ci_verdict::{Config, Plan, Settings};
 
 #[derive(Parser)]
 #[command(name = "ci-verdict", version, about, after_help = "Exit codes: 0 planned or green, 1 red, 2 can't decide.")]
@@ -94,7 +92,11 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Plan { base, head, paths, each, all, config, check } => {
             let path = config;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let mut config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
+            let settings = Settings::parse(&text).with_context(|| format!("{}", path.display()))?;
+            let mut crates = Crates { config: &path, head: head.as_deref(), read: None };
+            // Without a change to judge, no crate needs to be found, and they are anywhere.
+            let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
+            let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
                 if let Some(name) = config.names().find(|n| !output_name(n)) {
@@ -104,7 +106,6 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
-                find_crates(&mut config, &path, head.as_deref())?;
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
@@ -114,7 +115,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     (None, None) => anyhow::bail!("give --base, --paths or --all"),
                 };
                 let changed = change.paths()?;
-                if config.strict {
+                if config.strict() {
                     let uncovered = |paths: Vec<String>| paths.into_iter().filter(|p| !config.covers(p) && !is_own(p)).collect::<Vec<_>>();
                     // A change to the config can take the rule of a file that didn't change.
                     if changed.iter().any(is_own) {
@@ -150,9 +151,9 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         }
         Cmd::Result { plan, needs } => {
             let plan: Plan = read_json(&plan)?;
-            let (green, summary) = result::judge(&plan, &read_json(&needs)?);
-            print!("{summary}");
-            Ok(if green { ExitCode::SUCCESS } else { ExitCode::from(1) })
+            let verdict = ci_verdict::judge(&plan, &read_json(&needs)?);
+            print!("{}", verdict.summary);
+            Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Main { base, head, workflow, logs, prs } => {
             let logs = logs.iter().map(|arg| read_log(arg)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -191,30 +192,39 @@ struct PlanFor<'a> {
     plan: Plan,
 }
 
-/// Fills in the folders of the checks that name crates, from the workspace beside the config.
-fn find_crates(config: &mut Config, path: &Path, head: Option<&str>) -> anyhow::Result<()> {
-    let mut named = config.with_crates().peekable();
-    if named.peek().is_none() {
-        return Ok(());
+/// Finds the folders of the crates that checks name, in the workspace beside the config.
+struct Crates<'a> {
+    config: &'a Path,
+    head: Option<&'a str>,
+    read: Option<crates::Graph>,
+}
+
+impl Crates<'_> {
+    fn find(&mut self, check: &str, named: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+        let graph = match &mut self.read {
+            Some(graph) => graph,
+            read => read.insert(Self::read(self.config, self.head)?),
+        };
+        graph.folders(named).with_context(|| format!("check `{}`", escaped(check)))
     }
-    let top = work_tree()?.context("`crates` needs a work tree")?;
-    if let Some(head) = head {
-        let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
-        let (asked, here) = (tree(head)?, tree("HEAD")?);
-        ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
-        ensure!(
-            asked.stdout == here.stdout,
-            "`crates` reads the manifests of the checkout, and that isn't --head {}. Leave --head out to judge the checkout",
-            escaped(head)
-        );
+
+    fn read(config: &Path, head: Option<&str>) -> anyhow::Result<crates::Graph> {
+        let top = work_tree()?.context("`crates` needs a work tree")?;
+        if let Some(head) = head {
+            let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
+            let (asked, here) = (tree(head)?, tree("HEAD")?);
+            ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
+            ensure!(
+                asked.stdout == here.stdout,
+                "`crates` reads the manifests of the checkout, and that isn't --head {}. Leave --head out to judge the checkout",
+                escaped(head)
+            );
+        }
+        let folder = std::path::absolute(config)?.parent().context("a config without a folder")?.canonicalize()?;
+        // A config from a pipe has no workspace beside it.
+        let root = if folder.starts_with(&top) { folder } else { top.clone() };
+        crates::Graph::read(top, &root)
     }
-    let folder = std::path::absolute(path)?.parent().context("a config without a folder")?.canonicalize()?;
-    // A config from a pipe has no workspace beside it.
-    let mut graph = crates::Graph::read(&top, if folder.starts_with(&top) { &folder } else { &top })?;
-    for (name, crates, folders) in named {
-        *folders = graph.folders(crates).with_context(|| format!("check `{}`", escaped(name)))?;
-    }
-    Ok(())
 }
 
 /// Where the changed files come from.

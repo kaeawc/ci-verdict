@@ -1259,3 +1259,25 @@ fn a_workspace_below_the_top_works_in_a_hook() {
     let (code, err) = plan();
     assert!(code == Some(2) && err.contains("rust/.cargo/config.toml: git has it"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn cargo_settings_can_be_behind_a_link() {
+    use std::os::unix::fs::symlink;
+    let root = workspace("crates_settings_link", "nothing = ['**']\n[check.app]\ncrates = ['app']\n");
+    write(&root, "conf/cargo/config.toml", "");
+    symlink("conf/cargo", root.join(".cargo")).expect("link");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "link"]);
+    assert_eq!(ci_verdict_err(&root, &["plan", "--base", "HEAD"]).2, "");
+    // What it leads to can be left out.
+    write(&root, "conf/other", "");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "other"]);
+    for left_out in ["!/conf/cargo/config.toml", "!/conf/"] {
+        git(&root, &["sparse-checkout", "set", "--no-cone", "/*", left_out]);
+        std::fs::create_dir_all(root.join("conf")).expect("mkdir");
+        let (code, _, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD"]);
+        assert!(code == Some(2) && err.contains("but the checkout doesn't"), "{left_out}: {err}");
+    }
+}
