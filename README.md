@@ -15,13 +15,13 @@ cargo binstall ci-verdict            # a prebuilt binary
 cargo install --locked ci-verdict    # from source
 ```
 
-Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
+Each [release](https://github.com/tinkworks/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
 (x86-64 and arm64, static) and macOS (arm64), with a `.sha256` next to each.
 
 In GitHub Actions, one step puts the released binary on the PATH, with its checksum checked:
 
 ```yaml
-- uses: kaeawc/ci-verdict@<full commit id>
+- uses: tinkworks/ci-verdict@<full commit id>
 ```
 
 ## Use
@@ -173,7 +173,7 @@ ci:
   steps:
     # ... the step that fails if a job it needs did
     - if: failure() && github.event_name == 'push'
-      uses: kaeawc/ci-verdict/red-main@<full commit id>
+      uses: tinkworks/ci-verdict/red-main@<full commit id>
 ```
 
 It compares with the newest green push to the default branch, and for a push to another branch it only warns. While main is

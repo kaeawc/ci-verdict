@@ -1,4 +1,4 @@
-# Rules that need no compiling: https://github.com/kaeawc/repo-rules
+# Rules that need no compiling: https://github.com/tinkworks/repo-rules
 
 [[agree]]
 id = "msrv"

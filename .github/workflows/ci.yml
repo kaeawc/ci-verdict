@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
-      - uses: kaeawc/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # v0.2.0
+      - uses: tinkworks/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # v0.2.0
         id: setup
         continue-on-error: true
         with:
@@ -111,9 +111,9 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$RUNNER_TEMP" "$tool"
           done <<'EOF'
           actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          lock-rules 534a267857e7d80ef3de706963a347f549a1038be71b51edd8b3fc7d7dc7f02a kaeawc/lock-rules/releases/download/v0.3.0/lock-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
-          release-plan e5c5fdfbb6bbc0c29db1d1f8d2ce792232e79368658cb7f873e6c674a7406aea kaeawc/release-plan/releases/download/v0.2.0/release-plan-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 kaeawc/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          lock-rules 534a267857e7d80ef3de706963a347f549a1038be71b51edd8b3fc7d7dc7f02a tinkworks/lock-rules/releases/download/v0.3.0/lock-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+          release-plan e5c5fdfbb6bbc0c29db1d1f8d2ce792232e79368658cb7f873e6c674a7406aea tinkworks/release-plan/releases/download/v0.2.0/release-plan-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 tinkworks/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
           EOF
       - run: cargo deny --locked check
       - run: '"$RUNNER_TEMP/repo-rules" check'
