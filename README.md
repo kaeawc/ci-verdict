@@ -11,8 +11,8 @@ $ ci-verdict plan --base origin/main
 ## Install
 
 ```bash
-cargo binstall --git https://github.com/kaeawc/ci-verdict ci-verdict    # a prebuilt binary
-cargo install --locked --git https://github.com/kaeawc/ci-verdict       # from source
+cargo binstall ci-verdict            # a prebuilt binary
+cargo install --locked ci-verdict    # from source
 ```
 
 Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
