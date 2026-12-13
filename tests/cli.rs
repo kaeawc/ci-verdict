@@ -160,6 +160,10 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         ("docs/a.rs\na.rs\n", true, false),
         ("docs/a.rs\r\na.rs", true, false),
         ("docs/é.rs\0a.rs\0", true, false),
+        ("docs/\"a\\.rs\0\"a\".rs\0", true, false),
+        // A repository inside this one, as `git ls-files --others` names it.
+        ("docs/a/\n", false, false),
+        ("docs/a.rs\nvendor/\n", true, true),
         ("docs/a.rs\0", false, false),
         // In doubt, everything.
         ("", true, true),
@@ -183,12 +187,22 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         "./ci-verdict.toml\n",
         "docs/../ci-verdict.toml\n",
         "/ci-verdict.toml\n",
-        "docs/\n",
         "docs//a.rs\0",
+        "/\n",
+        "docs\\a.rs\n",
         "\u{feff}docs/a.rs\n",
     ] {
         let (code, out, err) = plan_paths(&root, odd, &[], None);
         assert!(code == Some(2) && out.is_empty() && err.starts_with("ci-verdict: --paths: "), "{odd:?} {out}{err}");
+    }
+    std::fs::write(root.join("docs/list"), b"docs/\xff.rs\n").expect("write");
+    assert_eq!(ci_verdict(&root, &["plan", "--paths", "docs/list"]), (Some(2), String::new()));
+    #[cfg(unix)]
+    {
+        // Stdin that can't be read isn't an empty list.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(["plan", "--paths", "-"]).current_dir(&root).stdin(std::fs::File::open(&root).expect("open"));
+        assert_eq!(command.output().expect("run ci-verdict").status.code(), Some(2));
     }
     // From a file, with the config's change seen from a subdirectory too.
     std::fs::write(root.join("docs/list"), "ci-verdict.toml\n").expect("write");
@@ -257,6 +271,15 @@ fn a_strict_config_asks_git_which_files_are_there() {
         assert_eq!(at(dir, "ci-verdict.toml\n", true), all, "{dir:?}");
         assert_eq!(at(dir, "src/old/x.rs\ngone/y\n", false), (Some(2), vec!["- src/old/x.rs".to_owned()]), "{dir:?}");
     }
+    // A name that can't be looked up is no proof that the file is gone.
+    let long = "x".repeat(300);
+    assert_eq!(at("", &format!("{long}\n"), false), (Some(2), vec![format!("- {long}")]));
+    // Without a work tree there is nothing to ask.
+    let bare = root.join("bare.git");
+    git(&root, &["clone", "-q", "--bare", ".", "bare.git"]);
+    let (list, config) = (root.join("list.rs"), root.join("ci-verdict.toml"));
+    let args = ["plan", "--paths", list.to_str().expect("path"), "--config", config.to_str().expect("path")];
+    assert_eq!(ci_verdict(&bare, &args), (Some(2), String::new()));
     // Not checked out isn't deleted.
     git(&root, &["sparse-checkout", "set", "--no-cone", "/src/"]);
     assert!(!root.join("docs/a.rs").exists());
