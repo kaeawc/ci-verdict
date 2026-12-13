@@ -4,7 +4,7 @@ name: CI
 # replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
 # own superseded runs. release.yml calls this workflow too, in a group of its own. To find which
 # commit broke one test, run it alone at a commit:
-#   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
+#   gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 on:
   push:
     branches: [main]
@@ -51,7 +51,8 @@ jobs:
       - if: steps.setup.outcome == 'failure'
         run: |
           test "$(git rev-parse HEAD)" = "$SHA"
-          test -z "$(git status --porcelain)"
+          changed=$(git status --porcelain) # on its own line, so that its own failure counts
+          test -z "$changed"
           rustup toolchain install
         env:
           SHA: ${{ inputs.ref || github.sha }}
