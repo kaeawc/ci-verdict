@@ -1,7 +1,7 @@
 //! What to rerun to find the merge that broke main: from the failed jobs' logs and the merges
 //! since the last green commit. Pure: no git, no files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use anyhow::ensure;
@@ -10,7 +10,7 @@ use anyhow::ensure;
 pub(crate) struct Commit {
     pub(crate) sha: String,
     pub(crate) subject: String,
-    /// How it passed on its pull request.
+    /// Whether it added a failed test, and how it passed on its pull request.
     pub(crate) notes: Vec<String>,
 }
 
@@ -261,7 +261,7 @@ fn filter(f: &Failure) -> String {
     format!("binary_id(={}) & test(={})", escape(&f.binary), escape(&f.name))
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..7.min(sha.len())]
 }
 
@@ -295,6 +295,60 @@ fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String>
         commands.push(job.to_owned());
     }
     Ok((notes, commands))
+}
+
+/// The functions behind the failed tests in a log, without their modules. Empty for a log `report` refuses.
+pub(crate) fn failed_functions(text: &str) -> Vec<String> {
+    let runs = runs(text).map_or_default(|(runs, _)| runs);
+    let mut names: Vec<String> = runs
+        .iter()
+        .flat_map(|run| &run.failed)
+        .filter_map(|test| test.name.rsplit("::").next())
+        .filter(|name| !name.is_empty() && name.chars().all(in_name))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn in_name(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric()
+}
+
+/// Which commit added each function in `names`, from `git log -p --format=%x00%H`, newest first. Not one that a commit
+/// only moved, nor one that was removed first: it isn't new.
+pub(crate) fn added_by(log: &str, names: &HashSet<String>) -> HashMap<String, String> {
+    let mut first: HashMap<String, (i32, String)> = HashMap::new();
+    for commit in log.split('\0') {
+        let (sha, patch) = commit.split_once('\n').unwrap_or((commit, ""));
+        let mut count: HashMap<&str, i32> = HashMap::new();
+        for line in patch.lines() {
+            let sign = match line.as_bytes().first() {
+                Some(b'+') if !line.starts_with("+++ ") => 1,
+                Some(b'-') if !line.starts_with("--- ") => -1,
+                _ => continue,
+            };
+            for after in line.split("fn ").skip(1) {
+                let name = after.trim_start().split(|c| !in_name(c)).next().unwrap_or_default();
+                if names.contains(name) {
+                    *count.entry(name).or_default() += sign;
+                }
+            }
+        }
+        // The oldest change counts, and it comes last.
+        first.extend(count.into_iter().filter(|(_, n)| *n != 0).map(|(name, n)| (name.to_owned(), (n, sha.to_owned()))));
+    }
+    first.into_iter().filter(|(_, (n, _))| *n > 0).map(|(name, (_, sha))| (name, sha)).collect()
+}
+
+/// `fn a`, `fn b` and how many more.
+pub(crate) fn functions(names: &[&str]) -> String {
+    let mut list: Vec<String> = names.iter().take(3).map(|name| format!("`fn {name}`")).collect();
+    if names.len() > list.len() {
+        list.push(format!("{} more", names.len() - list.len()));
+    }
+    list.join(", ")
 }
 
 /// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
@@ -758,6 +812,25 @@ mod tests {
             }
             assert!(!out.contains("only merge"), "{n}: {out}");
         }
+    }
+
+    #[test]
+    fn a_patch_tells_which_commit_added_a_function() {
+        let names: HashSet<String> = ["new", "moved", "gone", "back", "twice"].map(str::to_owned).into();
+        // Newest first, as git lists them.
+        let patch = "\0c3\n\n+++ b/fn new() {\n+fn new() {}\n+fn back() {}\n+fn twice() {}\n\
+                     \0c2\n\n--- a/x\n+++ b/x\n@@ -1 +1 @@ fn new() {\n-fn moved() {\n+    async fn moved() {\n-fn gone() {}\n-fn back() {}\n\
+                     \0c1\n\n+fn newer() {}\n+see fn  twice<T>() and fn other()\n";
+        let mut added: Vec<_> = added_by(patch, &names).into_iter().collect();
+        added.sort();
+        assert_eq!(added, [("new".to_owned(), "c3".to_owned()), ("twice".to_owned(), "c1".to_owned())]);
+    }
+
+    #[test]
+    fn a_failed_test_is_a_function() {
+        let functions = |name: &str| failed_functions(&synthetic(1, &[&format!("        FAIL [   0.004s] (3/3) fx::cli {name}")]));
+        assert_eq!(functions("a::b::works"), ["works"]);
+        assert_eq!(functions("a::case 1"), [] as [&str; 0], "a custom harness can use any name");
     }
 
     #[test]

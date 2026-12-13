@@ -175,6 +175,49 @@ fn main_says_how_old_main_was_when_each_pull_request_passed() {
 }
 
 #[test]
+fn main_names_the_merge_that_added_the_failed_test() {
+    let (root, ids) = history("main_new_test");
+    // Its full name is `m::nested_fail`.
+    let name = "nested_fail";
+    let test = format!("#[test]\nfn {name}() {{}}\n");
+    let commit = |file: &str, text: &str, subject: &str| {
+        std::fs::write(root.join(file), text).expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", subject]);
+        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let (c6, c7) = (commit("a.rs", &test, "c6"), commit("a.rs", &format!("// moved\n{test}"), "c7"));
+    let pr = |sha: &str, hour: u8| {
+        let check = format!(r#"{{"name":"rust","conclusion":"SUCCESS","startedAt":"20{hour}-01-01T00:00:00Z"}}"#);
+        format!(r#"{{"number":1,"mergeCommit":{{"oid":"{sha}"}},"statusCheckRollup":[{check}]}}"#)
+    };
+    // The run of c7's pull request started before c6 landed, that of c6's after c5.
+    std::fs::write(root.join("prs.json"), format!("[{},{},{}]", pr(&c7, 20), pr(&c6, 99), pr(&ids[4], 99))).expect("write");
+    std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
+    // A patch must read the same whatever git is set to show.
+    for (key, value) in [("color.ui", "always"), ("diff.noprefix", "true"), ("diff.external", "false"), ("log.diffMerges", "off")] {
+        git(&root, &["config", key, value]);
+    }
+    let s = |sha: &str| sha[..7].to_owned();
+    let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log"]);
+    assert!(
+        out.contains(&format!("- `{}` c6\n  - adds `fn {name}`, the name of a failed test\n- `{}` c5\n", s(&c6), s(&ids[4]))),
+        "{out}{err}"
+    );
+    assert!(out.contains(&format!("- `{}` c7\n- `{}`", s(&c7), s(&c6))), "a test that only moved isn't new: {out}");
+
+    let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log", "--prs", "prs.json"]);
+    let before = format!(", before `{}` added `fn {name}`\n", s(&c6));
+    let notes: Vec<bool> = out.split_inclusive('\n').filter(|l| l.contains("on pull request")).map(|l| l.ends_with(&before)).collect();
+    assert_eq!(notes, [true, false, true], "its run was older, it adds the test itself, it came earlier: {out}{err}");
+
+    // It was there at the base, so it isn't new.
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &c6, "--log", "rust=rust.log"]);
+    assert!(out.contains("c7") && !out.contains("adds `fn"), "{out}");
+}
+
+#[test]
 fn main_reads_the_merges_whatever_git_is_set_to_show() {
     let (root, ids) = history("main_signatures");
     // A signed commit, with a signature nobody can check: git then prints `No signature` before it.
