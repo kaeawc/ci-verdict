@@ -280,10 +280,12 @@ fn paths_in(list: &[u8]) -> anyhow::Result<Vec<String>> {
     let paths: Vec<&str> = if nul { text.split('\0').collect() } else { text.lines().collect() };
     let mut named = Vec::new();
     for path in paths.into_iter().filter(|p| !p.is_empty()) {
+        // How `git ls-files --others` names a repository inside this one. `git diff` names it without the slash.
+        let path = path.strip_suffix('/').unwrap_or(path);
         let wrong = if path.contains(char::is_control) || path.starts_with('\u{feff}') {
             "has a control character or a byte order mark in it: was all of the list made with `-z`?"
-        } else if !nul && path.starts_with('"') {
-            "is quoted: use `-z` in the git command"
+        } else if !nul && path.contains(['"', '\\']) {
+            "has a quote or a backslash: use `-z` in the git command, or it quotes such names"
         } else if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
             "isn't a file's path from the top of the repository, like `src/main.rs`"
         } else {
