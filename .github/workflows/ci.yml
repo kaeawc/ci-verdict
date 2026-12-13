@@ -83,7 +83,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - name: Install actionlint, lock-rules and repo-rules
+      - name: Install actionlint, lock-rules, release-plan and repo-rules
         run: |
           while read -r tool sha256 release; do
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tool.tar.gz" "https://github.com/$release"
@@ -91,14 +91,24 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$RUNNER_TEMP" "$tool"
           done <<'EOF'
           actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          lock-rules b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422 kaeawc/lock-rules/releases/download/v0.2.0/lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          repo-rules cf469fffc72684b8aa6a3ca72d3f70dc8d41b7185728eca209ae59da483d9716 kaeawc/repo-rules/releases/download/v0.1.0/repo-rules-x86_64-unknown-linux-musl-v0.1.0.tar.gz
+          lock-rules 534a267857e7d80ef3de706963a347f549a1038be71b51edd8b3fc7d7dc7f02a kaeawc/lock-rules/releases/download/v0.3.0/lock-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+          release-plan e5c5fdfbb6bbc0c29db1d1f8d2ce792232e79368658cb7f873e6c674a7406aea kaeawc/release-plan/releases/download/v0.2.0/release-plan-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 kaeawc/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
           EOF
       - run: cargo deny --locked check
       - run: '"$RUNNER_TEMP/repo-rules" check'
       # cargo-deny judges duplicates and sources. This shows the change, and fails on a changed checksum.
       - if: github.event_name == 'pull_request'
         run: '"$RUNNER_TEMP/lock-rules" --base HEAD^1 --warn duplicate --warn source'
+      # Merging a version change publishes it, so say so before the merge. That takes the tags.
+      - if: github.event_name == 'pull_request'
+        run: |
+          git diff --quiet HEAD^1 HEAD -- Cargo.toml || git fetch --quiet --unshallow --tags origin
+          plan=$("$RUNNER_TEMP/release-plan" pr --branch "$HEAD_REF" --base HEAD^1)
+          echo "$plan"
+          if grep -qx 'mode=dry-run' <<<"$plan"; then echo "::notice title=This releases::$(sed -n 's/^why=//p' <<<"$plan")"; fi
+        env:
+          HEAD_REF: ${{ github.head_ref }}
       - run: cargo shear
       - run: '"$RUNNER_TEMP/actionlint"'
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
