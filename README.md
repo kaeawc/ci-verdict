@@ -156,7 +156,9 @@ ci:
       uses: kaeawc/ci-verdict/red-main@<full commit id>
 ```
 
-It compares with the newest green push to `main`. Nothing is downloaded while main is green.
+It compares with the newest green push to the default branch, and for a push to another branch it only warns. While main is
+green, ci-verdict isn't downloaded. The commands it prints name each job as GitHub shows it, so that has to be what the workflow's
+`job` input takes.
 
 ## Exit codes
 

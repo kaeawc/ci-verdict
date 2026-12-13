@@ -18,4 +18,5 @@ runs:
       shell: bash
       env:
         WORKFLOW: ${{ inputs.workflow }}
+        BRANCH: ${{ github.event.repository.default_branch }}
         GH_TOKEN: ${{ inputs.token }}
