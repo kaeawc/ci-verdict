@@ -80,7 +80,8 @@ alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. Th
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
 If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
-report says so and adds a command for the whole job. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
+report says so and adds a command for the whole job. If no test is listed, it shows what each
+step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
 
 ## Exit codes
 

@@ -173,6 +173,78 @@ fn runs(text: &str) -> Result<(Vec<Run>, bool), String> {
     Ok((runs, cargo_test_failed))
 }
 
+/// The name of the step that starts here, and the lines of its header. A step can print a group called `Run ...` too, but
+/// not with the `shell:` GitHub adds to a script.
+fn step_header(lines: &[String]) -> Option<(&str, usize)> {
+    let name = lines.first()?.strip_prefix("##[group]Run ")?;
+    let end = 1 + lines[1..].iter().position(|l| l == "##[endgroup]" || l.starts_with("##[group]"))?;
+    let action = name.split(' ').next().is_some_and(|word| word.contains('@') || word.starts_with("./"));
+    (lines[end] == "##[endgroup]" && (action || lines[..end].iter().any(|l| l.starts_with("shell: ")))).then_some((name, end + 1))
+}
+
+/// What each step that reported an error said. There can be several: a step that may fail, the one that failed the job,
+/// and a cleanup that ran after it.
+fn failed_steps(text: &str) -> Vec<String> {
+    let lines: Vec<String> = text.lines().map(body).collect();
+    let mut steps = vec![("The log".to_owned(), 0)];
+    let mut starts = Vec::new();
+    for i in 0..lines.len() {
+        if let Some((name, header)) = step_header(&lines[i..]) {
+            starts.push(i);
+            // The header holds the step's script, which can mention an error.
+            steps.push((format!("`Run {}`", quoted_line(name).replace('`', "'")), i + header));
+        }
+    }
+    starts.push(lines.len());
+    steps.iter().zip(starts).filter_map(|((name, start), end)| said(name, lines.get(*start..end)?)).collect()
+}
+
+/// The first errors of a step, each with the place it points to, or else its last lines. `None` if it didn't fail.
+fn said(step: &str, lines: &[String]) -> Option<String> {
+    const ERROR: &str = "##[error]";
+    let end = lines.iter().rposition(|l| l.starts_with(ERROR))?;
+    let mut errors: Vec<&str> = Vec::new();
+    let mut count = 0;
+    for (i, line) in lines[..=end].iter().enumerate() {
+        let error = match line.strip_prefix(ERROR) {
+            Some(text) if text.trim().is_empty() || text.starts_with("Process completed with exit code") => continue,
+            Some(text) => text,
+            None if line.starts_with("error:") || line.starts_with("error[") => line,
+            None => continue,
+        };
+        let place = lines.get(i + 1).filter(|l| ["--> ", "╭▸ ", "┌─ "].iter().any(|arrow| l.trim_start().starts_with(arrow)));
+        if count < 5 && (place.is_some() || !errors.contains(&error)) {
+            count += 1;
+            errors.push(error);
+            errors.extend(place.map(String::as_str));
+        }
+    }
+    let (verb, shown) = if errors.is_empty() {
+        let mut last: Vec<&str> = lines[..end].iter().map(String::as_str).collect();
+        last.retain(|l| !l.trim().is_empty() && !l.starts_with(ERROR));
+        ("ends with", last.split_off(last.len().saturating_sub(10)))
+    } else {
+        ("says", errors)
+    };
+    if shown.is_empty() {
+        return None;
+    }
+    // Indented, not fenced: a line can't end the block.
+    let shown: Vec<String> = shown.into_iter().map(|l| format!("    {}", quoted_line(l))).collect();
+    Some(format!("{step} {verb}:\n\n{}", shown.join("\n")))
+}
+
+/// At most 200 characters of a log's line, which can't give the GitHub runner a command.
+fn quoted_line(line: &str) -> String {
+    let mut short: String = line.chars().take(200).collect();
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    let text = crate::escaped(&short.replace('\t', "    "));
+    let words = text.trim_start();
+    if words.starts_with("::") { format!("{}\\{words}", &text[..text.len() - words.len()]) } else { text }
+}
+
 /// Quoted so that a shell reads it back as one word.
 fn quote(s: &str) -> String {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./:=@%+,-".contains(&b)) {
@@ -213,6 +285,9 @@ fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String>
     let mut commands: Vec<String> = failed.map(|test| format!("{job} -f test={}", quote(&filter(test)))).collect();
     if commands.is_empty() && notes.is_empty() {
         notes.push("The tests passed in this log, so the job failed outside them.".to_owned());
+    }
+    if commands.is_empty() {
+        notes.extend(failed_steps(text));
     }
     if commands.is_empty() || cargo_test_failed || runs.iter().any(|run| !run.is_complete()) {
         commands.push(job.to_owned());
@@ -539,6 +614,94 @@ mod tests {
         );
         assert_eq!(out.matches("gh workflow run").count(), 6, "{out}");
         assert_eq!(out.matches("```bash").count(), 6, "{out}");
+    }
+
+    /// A step as GitHub logs it, after one that passed and before the cleanup.
+    fn step(output: &str, end: &str) -> String {
+        let stamp = |l: &str| format!("2026-12-13T01:02:32.6547597Z {l}\n");
+        let before = "##[group]Run cargo fmt --check\nshell: bash\n##[endgroup]\nerror: of another step\n";
+        let text = format!(
+            "{before}##[group]Run make check\nerror: of the script\nshell: bash\n##[endgroup]\n{output}\n{end}\nPost job cleanup.\nerror: of the cleanup"
+        );
+        text.lines().map(stamp).collect()
+    }
+
+    const EXIT: &str = "##[error]Process completed with exit code 1.";
+
+    #[test]
+    fn a_failure_outside_the_tests_shows_the_errors_of_the_failed_step() {
+        let output = "\x1b[1m\x1b[91merror\x1b[0m: `ser` should be `set`\n   ╭▸ ./a.txt:22:64\n   │\nerror: `ser` should be `set`\n   \
+                      ╭▸ ./a.txt:22:125\nerror[yanked]: detected yanked crate\n   ┌─ Cargo.lock:9:1\nerror[yanked]: detected yanked crate\n  --> Cargo.lock:12\nzizmor: ok";
+        let want = "\n`Run make check` says:\n\n    error: `ser` should be `set`\n       ╭▸ ./a.txt:22:64\n    error: `ser` should be `set`\n       \
+                    ╭▸ ./a.txt:22:125\n    error[yanked]: detected yanked crate\n       ┌─ Cargo.lock:9:1\n    error[yanked]: detected yanked crate\n      --> Cargo.lock:12\n\n```bash\n";
+        let out = job_only(&step(output, EXIT));
+        assert!(out.contains(want), "{out}\nwant {want}");
+        // The form `gh run view --log` gives.
+        let view = step(output, EXIT).lines().map(|l| format!("rust\tRun make check\t{l}\n")).collect::<Vec<_>>().concat();
+        assert!(job_only(&view).contains(want), "{out}");
+        // An action reports its error this way.
+        let out = job_only(&step("Fetching", "##[error]Unable to find the artifact"));
+        assert!(out.contains("\n\n    Unable to find the artifact\n\n"), "{out}");
+    }
+
+    #[test]
+    fn without_an_error_line_the_failed_step_shows_its_end() {
+        let output = (1..=20).map(|i| format!("FAIL: plan {i}\n\n")).collect::<Vec<_>>().concat();
+        let out = job_only(&step(&output, EXIT));
+        let want = (11..=20).map(|i| format!("    FAIL: plan {i}\n")).collect::<Vec<_>>().concat();
+        assert!(out.contains(&format!("\n`Run make check` ends with:\n\n{want}\n```bash\n")), "{out}");
+        // Which step failed isn't known, or it said nothing.
+        for text in ["boom\n", &step("", EXIT)] {
+            let out = job_only(text);
+            assert!(!out.contains("make check") && !out.contains("    "), "{out}");
+        }
+    }
+
+    #[test]
+    fn every_step_that_reports_an_error_is_shown() {
+        // A cleanup that runs `always()` reports an error of its own.
+        let upload = "##[group]Run actions/upload@v4\nwith:\n##[endgroup]\n##[error]No files were found";
+        let out = job_only(&step(&format!("error: the cause\n{EXIT}\n{upload}"), "done"));
+        let want =
+            "\n`Run make check` says:\n\n    error: the cause\n\n`Run actions/upload@v4` says:\n\n    No files were found\n\n```bash\n";
+        assert!(out.contains(want), "{out}");
+        assert!(!out.contains("of another step"), "{out}");
+    }
+
+    #[test]
+    fn a_group_the_step_prints_is_not_a_step() {
+        let out = job_only(&step("##[group]Run tests\nerror: inside\n##[endgroup]\nbye", EXIT));
+        assert!(out.contains("\n`Run make check` says:\n\n    error: inside\n\n"), "{out}");
+        // Nor one it never closes, whose end isn't the next step's.
+        let next = "##[group]Run make clean\nshell: bash\n##[endgroup]";
+        let out = job_only(&step(&format!("##[group]Run tests\nerror: inside\n{EXIT}\n{next}"), "cleaned"));
+        assert!(out.contains("\n`Run make check` says:\n\n    error: inside\n\n"), "{out}");
+    }
+
+    #[test]
+    fn an_error_without_text_is_none() {
+        let out = job_only(&step("useful\n##[error]", EXIT));
+        assert!(out.contains("\n`Run make check` ends with:\n\n    useful\n\n"), "{out}");
+        assert!(!job_only("##[error]\n").contains("says"), "nothing to show");
+        assert!(job_only("##[error]No space left\n").contains("\nThe log says:\n\n    No space left\n\n"), "before the first step");
+    }
+
+    #[test]
+    fn the_errors_shown_are_few_short_and_no_command_for_the_runner() {
+        let output = (1..=20).map(|i| format!("error: {i}\nerror: {i}\n")).collect::<Vec<_>>().concat();
+        let out = job_only(&step(&output, EXIT));
+        assert!(out.contains("    error: 1\n    error: 2\n    error: 3\n    error: 4\n    error: 5\n\n```bash"), "{out}");
+        let out = job_only(&step(&format!("error: {}", "é".repeat(500)), EXIT));
+        assert!(out.contains(&format!("    error: {}…\n", "é".repeat(193))), "{out}");
+        let out = job_only(&step("  ::add-mask::x\n```\na ##[add-mask]y", EXIT));
+        assert!(out.contains("      \\::add-mask::x\n    ```\n    a ##\\[add-mask]y\n"), "{out}");
+        assert!(!out.lines().any(|l| l.trim_start().starts_with("::")) && !out.contains("##["), "{out}");
+    }
+
+    #[test]
+    fn a_failed_test_is_shown_without_the_errors_around_it() {
+        let out = report_of(&step(&synthetic(1, &[FAIL_X]).replace("    Starting", "error: x\n    Starting"), EXIT)).expect("report");
+        assert!(out.contains("-f test=") && !out.contains("make check"), "{out}");
     }
 
     #[test]
