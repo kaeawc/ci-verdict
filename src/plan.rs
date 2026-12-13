@@ -130,6 +130,8 @@ mod tests {
         assert_eq!(plan(&["src/a.rs"]), (vec!["rust".into(), "typos".into()], "src/a.rs changed".into()));
         assert_eq!(plan(&["README.md", "docs/a/b.md"]).0, ["typos"]);
         assert_eq!(plan(&["README.md", "Cargo.lock"]).0, ["deny", "rust", "typos"]);
+        // `nothing` doesn't take a path from the check that names it.
+        assert_eq!(plan(&["docs/example.rs"]).0, ["rust", "typos"]);
     }
 
     #[test]

@@ -60,6 +60,18 @@ steps:
     run: cargo test
 ```
 
+Give `--check` more than once for several answers from one run, a line each. An unknown name among them, and none is
+written.
+
+For files that aren't in a commit yet, give the paths instead of `--base`, one a line from the top of the repository:
+
+```bash
+git diff --name-only --no-renames HEAD | ci-verdict plan --paths -
+```
+
+`--paths` takes a file or `-`. With `-z` in the git command, names with odd characters work too. New files aren't in that
+diff: add `git ls-files --others --exclude-standard`. An empty list runs everything.
+
 Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
 check name that isn't letters, digits, `_` and `-` is exit 2, never `false`.
 

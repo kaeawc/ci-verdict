@@ -137,6 +137,79 @@ fn a_strict_config_cannot_drop_the_rule_of_an_unchanged_file() {
     assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
 }
 
+/// `plan --paths -` with this on stdin.
+fn plan_paths(root: &Path, stdin: &str, args: &[&str], output: Option<&Path>) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(["plan", "--paths", "-"]).args(args).current_dir(root).env_remove("GITHUB_OUTPUT");
+    if let Some(file) = output {
+        command.env("GITHUB_OUTPUT", file);
+    }
+    let pipe = std::process::Stdio::piped;
+    let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+    // It may refuse its arguments without reading this.
+    let _ = std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes());
+    let out = child.wait_with_output().expect("wait");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_list_of_paths_is_judged_like_a_diff() {
+    let root = repo("paths");
+    for (stdin, rust, deny) in [
+        ("docs/a.rs\n", false, false),
+        ("docs/a.rs\na.rs\n", true, false),
+        ("docs/a.rs\r\na.rs", true, false),
+        ("docs/a\nb\0a.rs\0", true, false),
+        ("docs/a.rs\0", false, false),
+        // In doubt, everything.
+        ("", true, true),
+        ("\n\n", true, true),
+        ("docs/a.rs\nnew\n", true, true),
+        ("docs/a.rs\nci-verdict.toml\n", true, true),
+    ] {
+        let (code, out, err) = plan_paths(&root, stdin, &["--check", "rust", "--check", "deny"], None);
+        assert_eq!((code, out), (Some(0), format!("rust={rust}\ndeny={deny}\n")), "{stdin:?} {err}");
+        assert!(err.lines().count() == 2 && err.starts_with("ci-verdict: rust: ") && err.contains("\nci-verdict: deny: "), "{err}");
+    }
+    // From a file, with the config's change seen from a subdirectory too.
+    std::fs::write(root.join("docs/list"), "ci-verdict.toml\n").expect("write");
+    let (code, out) = ci_verdict(&root.join("docs"), &["plan", "--paths", "list", "--config", "../ci-verdict.toml"]);
+    assert!(code == Some(0) && out.matches("\"run\":true").count() == 2, "{out}");
+    for bad in [&["--paths", "no-such-file"][..], &["--paths", "docs/list", "--base", "HEAD^"], &["--paths", "docs/list", "--all"], &[]] {
+        assert_eq!(ci_verdict(&root, &[&["plan"], bad].concat()), (Some(2), String::new()), "{bad:?}");
+    }
+}
+
+#[test]
+fn several_checks_are_all_answered_or_none() {
+    let root = repo("several");
+    let file = root.join("output");
+    std::fs::write(&file, "open").expect("write");
+    assert_eq!(plan_paths(&root, "a.rs\n", &["--check", "rust", "--check", "dney"], Some(&file)).0, Some(2));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "open");
+    let (_, out, _) = plan_paths(&root, "a.rs\n", &["--check", "rust", "--check", "deny"], Some(&file));
+    assert_eq!(out, "rust=true\ndeny=false\n");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), format!("open\n{out}"));
+}
+
+#[test]
+fn a_strict_config_judges_a_list_of_paths_too() {
+    let root = repo("strict_paths");
+    std::fs::write(root.join("ci-verdict.toml"), "strict = true\n[check.rust]\npaths = ['*.rs']\n").expect("write");
+    std::fs::write(root.join("new"), "x").expect("write");
+    let last = |stdin: &str| {
+        let (code, _, err) = plan_paths(&root, stdin, &[], None);
+        (code, err.lines().skip(1).map(str::to_owned).collect::<Vec<_>>())
+    };
+    assert_eq!(last("a.rs\n"), (Some(0), vec![]));
+    assert_eq!(last("a.rs\nnew\n"), (Some(2), vec!["- new".into()]), "git doesn't know this file yet");
+    assert_eq!(last("gone\n"), (Some(0), vec![]));
+    assert_eq!(last("ci-verdict.toml\n"), (Some(2), vec!["- docs/a.rs".into()]), "a file that didn't change");
+    assert_eq!(last("ci-verdict.toml\nnew\n"), (Some(2), vec!["- docs/a.rs".into(), "- new".into()]));
+    std::fs::remove_file(root.join("docs/a.rs")).expect("remove");
+    assert_eq!(last("ci-verdict.toml\n"), (Some(0), vec![]));
+}
+
 #[test]
 fn a_subdirectory_sees_every_change_whatever_git_is_set_to_show() {
     let root = repo("relative");

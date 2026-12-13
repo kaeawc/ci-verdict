@@ -7,7 +7,7 @@ mod result;
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -28,19 +28,24 @@ enum Cmd {
     /// Print the checks a change needs, each with the reason, as one line of JSON.
     Plan {
         /// The commit the change is compared with.
-        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
         #[arg(long, conflicts_with = "all")]
         head: Option<String>,
+        /// The changed files, instead of two commits: a file, or `-` for stdin, with one path a line from the top of the
+        /// repository. Separated by NUL if there is one.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "base", "head"])]
+        paths: Option<PathBuf>,
         /// Run every check, without looking at git.
         #[arg(long)]
         all: bool,
         #[arg(long, default_value = "ci-verdict.toml")]
         config: PathBuf,
         /// Print `NAME=true` or `NAME=false`, and append it to the file `$GITHUB_OUTPUT` names; the reason goes to stderr.
+        /// Can be given more than once.
         #[arg(long, value_name = "NAME")]
-        check: Option<String>,
+        check: Vec<String>,
     },
     /// Compare the plan with what the jobs did, and print a summary.
     Result {
@@ -82,11 +87,11 @@ fn main() -> ExitCode {
 
 fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     match command {
-        Cmd::Plan { base, head, all, config, check } => {
+        Cmd::Plan { base, head, paths, all, config, check } => {
             let path = config;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             let config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
-            if check.is_some() {
+            if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
                 if let Some(name) = config.names().find(|n| !output_name(n)) {
                     anyhow::bail!("check `{}` can't be an output name: use only letters, digits, `_` and `-`", escaped(name));
@@ -95,20 +100,23 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
-                let base = base.context("give --base or --all")?;
-                let head = head.as_deref().unwrap_or("HEAD");
-                let changed = changed(&base, head, &[])?;
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
+                let change = match (&paths, &base) {
+                    (Some(list), _) => Change::Listed(listed(list)?),
+                    (None, Some(base)) => Change::Commits(base, head.as_deref().unwrap_or("HEAD")),
+                    (None, None) => anyhow::bail!("give --base, --paths or --all"),
+                };
+                let changed = change.paths()?;
                 if config.strict {
                     let uncovered = |paths: Vec<String>| paths.into_iter().filter(|p| !config.covers(p) && !is_own(p)).collect::<Vec<_>>();
                     // A change to the config can take the rule of a file that didn't change.
                     if changed.iter().any(is_own) {
-                        all_covered(&uncovered(files(head)?))?;
+                        all_covered(&uncovered(change.files()?))?;
                     } else if !uncovered(changed.clone()).is_empty() {
                         // A file that is gone needs no rule, so it only runs everything.
-                        all_covered(&uncovered(self::changed(&base, head, &["--diff-filter=d"])?))?;
+                        all_covered(&uncovered(change.still_there()?))?;
                     }
                 }
                 // A change that narrows the config must not be judged by the narrowed one.
@@ -117,25 +125,10 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     None => config.plan(&changed),
                 }
             };
-            match check {
-                None => println!("{}", serde_json::to_string(&plan)?),
-                Some(name) => {
-                    let Some(c) = plan.checks.get(&name) else {
-                        let names: Vec<&str> = plan.checks.keys().map(String::as_str).collect();
-                        anyhow::bail!("no check `{}` in the config; the checks are: {}", escaped(&name), names.join(", "));
-                    };
-                    let line = format!("{name}={}\n", c.run);
-                    if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
-                        // What an earlier command left without a newline would swallow the answer.
-                        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
-                        let text = if open_line { format!("\n{line}") } else { line.clone() };
-                        let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
-                        out.and_then(|mut f| f.write_all(text.as_bytes()))
-                            .with_context(|| format!("append to {}", Path::new(&file).display()))?;
-                    }
-                    print!("{line}");
-                    eprintln!("ci-verdict: {name}: {}", escaped(&c.why));
-                }
+            if check.is_empty() {
+                println!("{}", serde_json::to_string(&plan)?);
+            } else {
+                print_checks(&plan, &check)?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -174,6 +167,86 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// Where the changed files come from.
+enum Change<'a> {
+    Commits(&'a str, &'a str),
+    Listed(Vec<String>),
+}
+
+impl Change<'_> {
+    fn paths(&self) -> anyhow::Result<Vec<String>> {
+        match self {
+            Self::Commits(base, head) => changed(base, head, &[]),
+            Self::Listed(paths) => Ok(paths.clone()),
+        }
+    }
+
+    /// The changed files without the deleted ones.
+    fn still_there(&self) -> anyhow::Result<Vec<String>> {
+        match self {
+            Self::Commits(base, head) => changed(base, head, &["--diff-filter=d"]),
+            Self::Listed(paths) => {
+                let root = work_tree()?.context("--paths with a strict config needs a work tree")?;
+                // Only "not found" is gone: a file that can't be looked at is there.
+                let gone = |p: &String| std::fs::symlink_metadata(root.join(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                Ok(paths.iter().filter(|p| !gone(p)).cloned().collect())
+            }
+        }
+    }
+
+    /// Every file, changed or not.
+    fn files(&self) -> anyhow::Result<Vec<String>> {
+        match self {
+            Self::Commits(_, head) => files(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", head]),
+            // A listed file may be one git doesn't know yet, and one git knows may be gone.
+            Self::Listed(paths) => {
+                let mut all = files(&["ls-files", "--full-name", "-z", "--", ":/"])?;
+                all.extend(paths.iter().cloned());
+                all.sort_unstable();
+                all.dedup();
+                Self::Listed(all).still_there()
+            }
+        }
+    }
+}
+
+/// The paths in `file`, or on stdin for `-`.
+fn listed(file: &Path) -> anyhow::Result<Vec<String>> {
+    let mut text = Vec::new();
+    if file == Path::new("-") {
+        std::io::stdin().read_to_end(&mut text).context("read stdin")?;
+    } else {
+        text = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    }
+    if text.contains(&0) {
+        return Ok(split_nul(&text));
+    }
+    Ok(String::from_utf8_lossy(&text).lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
+/// One line for each of `names`, on stdout and in the file `$GITHUB_OUTPUT` names: all of them, or none.
+fn print_checks(plan: &Plan, names: &[String]) -> anyhow::Result<()> {
+    let (mut lines, mut reasons) = (String::new(), String::new());
+    for name in names {
+        let Some(c) = plan.checks.get(name) else {
+            let known: Vec<&str> = plan.checks.keys().map(String::as_str).collect();
+            anyhow::bail!("no check `{}` in the config; the checks are: {}", escaped(name), known.join(", "));
+        };
+        lines += &format!("{name}={}\n", c.run);
+        reasons += &format!("ci-verdict: {name}: {}\n", escaped(&c.why));
+    }
+    if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
+        // What an earlier command left without a newline would swallow the answer.
+        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
+        let text = if open_line { format!("\n{lines}") } else { lines.clone() };
+        let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
+        out.and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("append to {}", Path::new(&file).display()))?;
+    }
+    print!("{lines}");
+    eprint!("{reasons}");
+    Ok(())
+}
+
 /// Whether GitHub takes `name` as the name of a step's output.
 fn output_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -201,17 +274,17 @@ fn changed(base: &str, head: &str, more: &[&str]) -> anyhow::Result<Vec<String>>
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(paths(&out.stdout))
+    Ok(split_nul(&out.stdout))
 }
 
-/// Every file of a commit.
-fn files(commit: &str) -> anyhow::Result<Vec<String>> {
-    let out = git(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", commit])?;
-    ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(paths(&out.stdout))
+/// The files that this git command names.
+fn files(command: &[&str]) -> anyhow::Result<Vec<String>> {
+    let out = git(command)?;
+    ensure!(out.status.success(), "git {}: {}", command[0], String::from_utf8_lossy(&out.stderr).trim());
+    Ok(split_nul(&out.stdout))
 }
 
-fn paths(nul_separated: &[u8]) -> Vec<String> {
+fn split_nul(nul_separated: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(nul_separated).split_terminator('\0').map(str::to_owned).collect()
 }
 
@@ -237,17 +310,25 @@ fn all_covered(uncovered: &[String]) -> anyhow::Result<()> {
 /// `file` as `changed` would name it: as given, with its directory resolved, and what it points to if it's a link. Empty
 /// when it isn't in the work tree: elsewhere, a pipe, or a repository without one.
 fn in_work_tree(file: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    if git(&["rev-parse", "--is-inside-work-tree"])?.stdout == b"false\n" {
+    let Some(root) = work_tree()? else {
         return Ok(Vec::new());
-    }
-    let out = git(&["rev-parse", "--show-toplevel"])?;
-    ensure!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let root = Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')).canonicalize().context("resolve the work tree")?;
+    };
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let resolved = dir.canonicalize().map(|dir| dir.join(file.file_name().unwrap_or_default()));
     // On Linux a pipe resolves to a path that doesn't exist.
     let names = [std::path::absolute(file), resolved, file.canonicalize()];
     Ok(names.into_iter().flatten().filter_map(|p| p.strip_prefix(&root).ok().map(Path::to_owned)).collect())
+}
+
+/// The top of the work tree, if there is one.
+fn work_tree() -> anyhow::Result<Option<PathBuf>> {
+    if git(&["rev-parse", "--is-inside-work-tree"])?.stdout == b"false\n" {
+        return Ok(None);
+    }
+    let out = git(&["rev-parse", "--show-toplevel"])?;
+    ensure!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let root = String::from_utf8_lossy(&out.stdout);
+    Path::new(root.trim_end_matches('\n')).canonicalize().context("resolve the work tree").map(Some)
 }
 
 /// `JOB=FILE`, with the file read.
