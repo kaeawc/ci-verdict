@@ -37,6 +37,9 @@ enum Cmd {
         /// repository. Separated by NUL if there is one.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "base", "head"])]
         paths: Option<PathBuf>,
+        /// Plan for each changed file as if it were the only one: a line of JSON for each, with its `path`.
+        #[arg(long, conflicts_with_all = ["all", "check"])]
+        each: bool,
         /// Run every check, without looking at git.
         #[arg(long)]
         all: bool,
@@ -87,7 +90,7 @@ fn main() -> ExitCode {
 
 fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     match command {
-        Cmd::Plan { base, head, paths, all, config, check } => {
+        Cmd::Plan { base, head, paths, each, all, config, check } => {
             let path = config;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             let config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
@@ -120,10 +123,21 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     }
                 }
                 // A change that narrows the config must not be judged by the narrowed one.
-                match changed.iter().find(|p| is_own(p)) {
+                let plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
-                    None => config.plan(&changed),
+                    None => config.plan(changed),
+                };
+                if each {
+                    ensure!(!changed.is_empty(), "--each: no changed files");
+                    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+                    for path in &changed {
+                        serde_json::to_writer(&mut out, &PlanFor { path, plan: plan(std::slice::from_ref(path)) })?;
+                        writeln!(out)?;
+                    }
+                    out.flush()?;
+                    return Ok(ExitCode::SUCCESS);
                 }
+                plan(&changed)
             };
             if check.is_empty() {
                 println!("{}", serde_json::to_string(&plan)?);
@@ -165,6 +179,14 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// The plan for one path.
+#[derive(serde::Serialize)]
+struct PlanFor<'a> {
+    path: &'a str,
+    #[serde(flatten)]
+    plan: Plan,
 }
 
 /// Where the changed files come from.
