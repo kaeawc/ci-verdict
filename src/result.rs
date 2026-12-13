@@ -31,6 +31,8 @@ pub struct Verdict {
 }
 
 /// Compares what the jobs did with the plan. A job has the name of its check, and a planned check without one is red.
+/// A job the plan doesn't name is green when it succeeded or was skipped, and red when it failed, was cancelled or ended any
+/// other way.
 pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
     let mut problems = Vec::new();
     let mut rows = String::new();
@@ -45,9 +47,9 @@ pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
         let planned = if check.run { "yes" } else { "no" };
         let _ = writeln!(rows, "| {} | {planned} | {} | {} |", cell(name), word(result), cell(&check.why));
     }
-    // Jobs the plan doesn't know, such as the one that made it, must not fail either.
+    // Jobs the plan doesn't know, such as the one that made it, must not fail either. One that was skipped was never asked for.
     for (name, job) in needs.iter().filter(|(name, _)| !plan.checks.contains_key(*name)) {
-        if job.result != "success" {
+        if !matches!(job.result.as_str(), "success" | "skipped") {
             problems.push(format!("{}: {}", code(name), word(&job.result)));
         }
     }
@@ -123,9 +125,33 @@ mod tests {
             (r#"{"rust":{"result":"success"}}"#, "`deny` is in the plan but not in `needs`"),
             (r#"{"rust":{"result":"success"},"deny":{"result":"failure"}}"#, "`deny`: failure"),
             (r#"{"rust":{"result":"success"},"deny":{"result":"skipped"},"plan":{"result":"failure"}}"#, "`plan`: failure"),
+            (r#"{"rust":{"result":"success"},"deny":{"result":"skipped"},"plan":{"result":"cancelled"}}"#, "`plan`: cancelled"),
+            (r#"{"rust":{"result":"success"},"deny":{"result":"skipped"},"plan":{"result":"odd"}}"#, "`plan`: `odd`"),
         ] {
             let (green, summary) = judge_json(needs);
             assert!(!green && summary.contains(says), "{needs}: {summary}");
+        }
+    }
+
+    #[test]
+    fn a_job_the_plan_does_not_name_is_green_when_skipped() {
+        let (green, summary) = judge_json(r#"{"rust":{"result":"success"},"deny":{"result":"skipped"},"coverage":{"result":"skipped"}}"#);
+        assert!(green, "{summary}");
+    }
+
+    #[test]
+    fn a_skipped_job_is_green_only_when_not_planned() {
+        let skipped = r#"{"rust":{"result":"skipped"},"deny":{"result":"skipped"},"coverage":{"result":"skipped"}}"#;
+        let (green, summary) = judge_json(skipped);
+        assert!(!green && summary.contains("`rust` was planned but skipped") && !summary.contains("coverage"), "{summary}");
+    }
+
+    /// Every result for a job in no plan, and for one in it that isn't asked for: red exactly when it is not success or skipped.
+    #[test]
+    fn the_result_of_an_unplanned_job_decides_alone() {
+        for result in ["success", "skipped", "failure", "cancelled", "", "unknown"] {
+            let needs = format!(r#"{{"rust":{{"result":"success"}},"deny":{{"result":"skipped"}},"extra":{{"result":"{result}"}}}}"#);
+            assert_eq!(judge_json(&needs).0, matches!(result, "success" | "skipped"), "{result}");
         }
     }
 }

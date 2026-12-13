@@ -123,7 +123,9 @@ ci-verdict result --plan plan.json --needs needs.json >> "$GITHUB_STEP_SUMMARY"
 ```
 
 `needs.json` is GitHub's `${{ toJSON(needs) }}`. Job ids must match the check names. A check that was planned but
-skipped is red, so a typo in a job's condition can't pass as green.
+skipped is red, so a typo in a job's condition can't pass as green. A job the plan doesn't name was never asked for: it is
+green when it succeeded or was skipped, such as a bookkeeping job, or one with an `if:` of its own. Whatever the plan says, a
+job that failed or was cancelled is red.
 
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
 `JOB=FILE`; it needs no network:
