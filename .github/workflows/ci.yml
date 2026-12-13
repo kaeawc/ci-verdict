@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
-      - uses: kaeawc/ci-setup@b4eaa891241a77940739a1e4585c0252018c8d7a # v0.1.0
+      - uses: kaeawc/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # v0.2.0
         id: setup
         continue-on-error: true
         with:
@@ -67,17 +67,17 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
-      - if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       # Only the dependencies. Every run compiles this crate, and a test could pass on files that an older run left.
-      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         run: |
           cargo clean --locked --profile ci -p ci-verdict
           rm -rf target/tmp
-      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.deps-path }}
