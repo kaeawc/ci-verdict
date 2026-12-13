@@ -33,8 +33,8 @@ needs a test that shows why it is safe.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs `cargo deny`, `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to
-require.
+CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`, actionlint,
+zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Main is red
 

@@ -1,0 +1,18 @@
+# Rules that need no compiling: https://github.com/kaeawc/repo-rules
+
+[[agree]]
+id = "msrv"
+why = "clippy must lint for the Rust version we promise"
+at = [
+    { file = "Cargo.toml", pattern = '^rust-version = "(.+)"' },
+    { file = "clippy.toml", pattern = '^msrv = "(.+)"' },
+]
+
+# `main` reads nextest's log, and a failed test it can't read there is one nobody hears about.
+[[agree]]
+id = "nextest-log"
+why = "check src/red.rs against the new nextest's log, then change the version there"
+at = [
+    { file = ".github/workflows/ci.yml", pattern = 'cargo-nextest@([0-9.]+)' },
+    { file = "src/red.rs", pattern = 'Every status nextest ([0-9.]+) prints' },
+]
