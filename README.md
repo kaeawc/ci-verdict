@@ -11,8 +11,12 @@ $ ci-verdict plan --base origin/main
 ## Install
 
 ```bash
-cargo install --locked --git https://github.com/kaeawc/ci-verdict
+cargo binstall --git https://github.com/kaeawc/ci-verdict ci-verdict    # a prebuilt binary
+cargo install --locked --git https://github.com/kaeawc/ci-verdict       # from source
 ```
+
+Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
+(x86-64 and arm64, static) and macOS (arm64), with a `.sha256` next to each.
 
 ## Use
 
