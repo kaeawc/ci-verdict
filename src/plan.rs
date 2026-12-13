@@ -6,6 +6,8 @@ use anyhow::ensure;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::crates::Folders;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -28,13 +30,29 @@ struct CheckFile {
     always: bool,
     #[serde(default)]
     paths: Vec<String>,
+    /// These crates of the workspace, and the ones they build from.
+    #[serde(default)]
+    crates: Vec<String>,
+}
+
+struct Rule {
+    always: bool,
+    paths: GlobSet,
+    crates: Vec<String>,
+    folders: Folders,
+}
+
+impl Rule {
+    fn is_match(&self, path: &str) -> bool {
+        self.paths.is_match(path) || self.folders.have(path)
+    }
 }
 
 pub(crate) struct Config {
     full: GlobSet,
     nothing: GlobSet,
     pub(crate) strict: bool,
-    checks: BTreeMap<String, (bool, GlobSet)>,
+    checks: BTreeMap<String, Rule>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,10 +74,17 @@ impl Config {
         ensure!(!file.check.is_empty(), "no checks");
         let mut checks = BTreeMap::new();
         for (name, c) in file.check {
-            ensure!(c.always == c.paths.is_empty(), "check `{name}`: set either `paths` or `always = true`");
-            checks.insert(name, (c.always, globs(&c.paths)?));
+            let listed = !c.paths.is_empty() || !c.crates.is_empty();
+            ensure!(c.always != listed, "check `{name}`: set either `paths`, `crates` or both, or `always = true`");
+            checks.insert(name, Rule { always: c.always, paths: globs(&c.paths)?, crates: c.crates, folders: Folders::default() });
         }
         Ok(Self { full: globs(&file.full)?, nothing: globs(&file.nothing)?, strict: file.strict, checks })
+    }
+
+    /// The checks that name crates, whose folders have to be filled in before the first plan.
+    pub(crate) fn with_crates(&mut self) -> impl Iterator<Item = (&str, &[String], &mut Folders)> {
+        let named = self.checks.iter_mut().filter(|(_, rule)| !rule.crates.is_empty());
+        named.map(|(name, rule)| (name.as_str(), rule.crates.as_slice(), &mut rule.folders))
     }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
@@ -73,7 +98,7 @@ impl Config {
 
     /// Whether a pattern covers `path`. A check that always runs has none.
     pub(crate) fn covers(&self, path: &str) -> bool {
-        self.full.is_match(path) || self.nothing.is_match(path) || self.checks.values().any(|(_, paths)| paths.is_match(path))
+        self.full.is_match(path) || self.nothing.is_match(path) || self.checks.values().any(|rule| rule.is_match(path))
     }
 
     pub(crate) fn plan(&self, changed: &[String]) -> Plan {
@@ -85,12 +110,12 @@ impl Config {
         } else {
             changed.iter().find(|p| !self.covers(p)).map(|p| format!("nothing in the config covers {p}, so everything runs"))
         };
-        let decide = |(name, (always, paths)): (&String, &(bool, GlobSet))| {
+        let decide = |(name, rule): (&String, &Rule)| {
             let (run, why) = if let Some(why) = &everything {
                 (true, why.clone())
-            } else if *always {
+            } else if rule.always {
                 (true, "always runs".into())
-            } else if let Some(p) = changed.iter().find(|p| paths.is_match(p)) {
+            } else if let Some(p) = changed.iter().find(|p| rule.is_match(p)) {
                 (true, format!("{p} changed"))
             } else {
                 (false, "no changed file needs it".into())

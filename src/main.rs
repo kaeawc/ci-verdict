@@ -1,5 +1,6 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
+mod crates;
 mod plan;
 mod prs;
 mod red;
@@ -93,7 +94,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Plan { base, head, paths, each, all, config, check } => {
             let path = config;
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            let config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
+            let mut config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
                 if let Some(name) = config.names().find(|n| !output_name(n)) {
@@ -103,6 +104,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
+                find_crates(&mut config, &path)?;
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
@@ -187,6 +189,22 @@ struct PlanFor<'a> {
     path: &'a str,
     #[serde(flatten)]
     plan: Plan,
+}
+
+/// Fills in the folders of the checks that name crates, from the workspace beside the config.
+fn find_crates(config: &mut Config, path: &Path) -> anyhow::Result<()> {
+    let mut named = config.with_crates().peekable();
+    if named.peek().is_none() {
+        return Ok(());
+    }
+    let top = work_tree()?.context("`crates` needs a work tree")?;
+    let folder = std::path::absolute(path)?.parent().context("a config without a folder")?.canonicalize()?;
+    // A config from a pipe has no workspace beside it.
+    let mut graph = crates::Graph::read(&top, if folder.starts_with(&top) { &folder } else { &top })?;
+    for (name, crates, folders) in named {
+        *folders = graph.folders(crates).with_context(|| format!("check `{}`", escaped(name)))?;
+    }
+    Ok(())
 }
 
 /// Where the changed files come from.

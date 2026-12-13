@@ -818,3 +818,134 @@ fn a_config_can_come_through_a_pipe_or_to_a_bare_repository() {
     let args = ["plan", "--base", "HEAD^", "--check", "rust", "--config", config.to_str().expect("path")];
     assert_eq!(ci_verdict(&root.join(".git"), &args), (Some(0), "rust=false\n".into()));
 }
+
+/// A workspace with every kind of dependency; `crates/lone` is in none of them.
+fn workspace(name: &str, config: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |path: &str, text: &str| {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, text).expect("write");
+    };
+    let package = |path: &str, rest: &str| {
+        let name = path.rsplit('/').next().expect("name");
+        write(&format!("{path}/Cargo.toml"), &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n{rest}"));
+        write(&format!("{path}/src/lib.rs"), "");
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nresolver = '3'\nmembers = ['crates/*']\nexclude = ['vendor']\n[workspace.dependencies]\nshared = { path = 'crates/shared' }\n\
+         [patch.crates-io]\nregex = { path = 'vendor/regex' }\n",
+    );
+    let app = "[dependencies]\nshared.workspace = true\nnick = { path = '../renamed', package = 'renamed' }\n\
+        optional = { path = '../optional', optional = true }\next = { path = '../../vendor/ext' }\n\
+        [target.'cfg(windows)'.dependencies]\nwindows-only = { path = '../windows-only' }\n[build-dependencies]\ngen = { path = '../gen' }\n\
+        [dev-dependencies]\ntestkit = { path = '../testkit' }\n";
+    package("crates/app", app);
+    package(
+        "crates/shared",
+        "[dependencies]\ndeep = { path = '../deep' }\n[dev-dependencies]\nothers-tests = { path = '../others-tests' }\n",
+    );
+    for name in ["renamed", "optional", "windows-only", "gen", "testkit", "deep", "others-tests", "lone"] {
+        package(&format!("crates/{name}"), "");
+    }
+    package("vendor/ext", "[dependencies]\next-deep = { path = '../ext-deep' }\n");
+    for name in ["ext-deep", "regex", "unused"] {
+        package(&format!("vendor/{name}"), "");
+    }
+    // Nothing here may install it or fail on it.
+    write("rust-toolchain.toml", "[toolchain]\nchannel = '1.0.0-none'\n");
+    write("ci-verdict.toml", config);
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    root
+}
+
+/// Which of these files run `name`.
+fn runs<'a>(root: &Path, name: &str, files: &[&'a str]) -> Vec<&'a str> {
+    let (code, out, err) = plan_paths(root, &(files.join("\n") + "\n"), &["--each"], None);
+    assert_eq!((code, out.lines().count()), (Some(0), files.len()), "{err}");
+    let run = format!("\"{name}\":{{\"run\":true");
+    files.iter().zip(out.lines()).filter(|(_, line)| line.contains(&run)).map(|(file, _)| *file).collect()
+}
+
+#[test]
+fn a_check_runs_for_every_crate_it_builds_from() {
+    let root =
+        workspace("crates", "nothing = ['**']\n[check.app]\ncrates = ['app']\npaths = ['app.txt']\n[check.lone]\ncrates = ['lone']\n");
+    let shared = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"];
+    let app = [
+        "app.txt",
+        "crates/app/src/lib.rs",
+        "crates/app/data/new.bin",
+        "crates/shared/Cargo.toml",
+        "crates/deep/src/lib.rs",
+        "crates/renamed/src/lib.rs",
+        "crates/optional/src/lib.rs",
+        "crates/windows-only/src/lib.rs",
+        "crates/gen/src/lib.rs",
+        "crates/testkit/src/lib.rs",
+        "vendor/ext/src/lib.rs",
+        "vendor/ext-deep/src/lib.rs",
+        // A submodule.
+        "vendor",
+    ];
+    let patched = "vendor/regex/src/lib.rs";
+    let neither = ["crates/others-tests/src/lib.rs", "vendor/unused/src/lib.rs", "crates/app2/src/lib.rs", "README.md"];
+    let all = [&shared[..], &app, &[patched], &neither, &["crates/lone/src/lib.rs"]].concat();
+    assert_eq!(runs(&root, "app", &all), [&shared[..], &app, &[patched]].concat());
+    assert_eq!(runs(&root, "lone", &all), [&shared[..], &["vendor", patched, "crates/lone/src/lib.rs"]].concat());
+}
+
+#[test]
+fn a_dependency_that_is_taken_away_still_runs_the_check() {
+    let root = workspace("crates_gone", "nothing = ['**']\n[check.app]\ncrates = ['app']\n[check.lone]\ncrates = ['lone']\n");
+    let manifest = root.join("crates/shared/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).expect("read").replace("deep = { path = '../deep' }\n", "");
+    std::fs::write(manifest, text).expect("write");
+    git(&root, &["rm", "-qr", "crates/deep"]);
+    git(&root, &["commit", "-qam", "two"]);
+    let (code, out) = ci_verdict(&root, &["plan", "--base", "HEAD^"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains("\"app\":{\"run\":true,\"why\":\"crates/shared/Cargo.toml changed\"}") && out.contains("\"lone\":{\"run\":false"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_file_that_no_crate_has_is_still_unknown() {
+    let root = workspace("crates_unknown", "strict = true\n[check.app]\ncrates = ['app']\n");
+    let (code, _, err) = plan_paths(&root, "crates/lone/src/lib.rs\ncrates/deep/src/lib.rs\n", &[], None);
+    assert!(code == Some(2) && err.ends_with("- crates/lone/src/lib.rs\n"), "{err}");
+}
+
+#[test]
+fn crates_that_cannot_be_found_are_an_error() {
+    let root = workspace("crates_bad", "[check.app]\ncrates = ['app', 'ap']\n");
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD"]);
+    assert!(code == Some(2) && out.is_empty() && err.contains("no crate `ap` in the workspace; the crates are: app, deep"), "{err}");
+    assert_eq!(ci_verdict(&root, &["plan", "--all"]).0, Some(0), "this reads no crates");
+    std::fs::write(root.join("crates/deep/Cargo.toml"), "[package\n").expect("write");
+    std::fs::write(root.join("ci-verdict.toml"), "[check.app]\ncrates = ['app']\n").expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD"]);
+    assert!(code == Some(2) && out.is_empty() && err.contains("cargo metadata"), "{err}");
+}
+
+#[test]
+fn a_package_at_the_top_has_only_its_code() {
+    let root = files_repo("crates_top", &["src/a.rs"]);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    std::fs::create_dir_all(root.join("odd")).expect("mkdir");
+    std::fs::write(root.join("src/lib.rs"), "").expect("write");
+    std::fs::write(root.join("odd/main.rs"), "fn main() {}").expect("write");
+    let manifest = "[package]\nname = 'top'\nversion = '0.1.0'\nedition = '2024'\n[[bin]]\nname = 'odd'\npath = 'odd/main.rs'\n";
+    std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
+    std::fs::write(root.join("ci-verdict.toml"), "nothing = ['docs/**']\n[check.top]\ncrates = ['top']\n").expect("write");
+    let files = ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "docs/a.md", "data.bin"];
+    assert_eq!(runs(&root, "top", &files), ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "data.bin"]);
+    let (_, out, _) = plan_paths(&root, "data.bin\n", &[], None);
+    assert!(out.contains("nothing in the config covers data.bin"), "{out}");
+}

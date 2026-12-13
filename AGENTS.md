@@ -4,6 +4,7 @@ Decides which CI checks a change needs, and whether they all passed.
 
 ## Map
 
+- `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
