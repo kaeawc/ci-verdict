@@ -104,7 +104,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
-                find_crates(&mut config, &path)?;
+                find_crates(&mut config, &path, head.as_deref())?;
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
@@ -192,12 +192,18 @@ struct PlanFor<'a> {
 }
 
 /// Fills in the folders of the checks that name crates, from the workspace beside the config.
-fn find_crates(config: &mut Config, path: &Path) -> anyhow::Result<()> {
+fn find_crates(config: &mut Config, path: &Path, head: Option<&str>) -> anyhow::Result<()> {
     let mut named = config.with_crates().peekable();
     if named.peek().is_none() {
         return Ok(());
     }
     let top = work_tree()?.context("`crates` needs a work tree")?;
+    if let Some(head) = head {
+        let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
+        let (asked, here) = (tree(head)?, tree("HEAD")?);
+        ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
+        ensure!(asked.stdout == here.stdout, "`crates` reads the manifests of the checkout, and that isn't --head {}", escaped(head));
+    }
     let folder = std::path::absolute(path)?.parent().context("a config without a folder")?.canonicalize()?;
     // A config from a pipe has no workspace beside it.
     let mut graph = crates::Graph::read(&top, if folder.starts_with(&top) { &folder } else { &top })?;

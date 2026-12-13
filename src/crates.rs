@@ -4,7 +4,7 @@
 //! it, and the crate with that manifest is still among the folders.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, ensure};
@@ -32,6 +32,7 @@ struct Dependency {
 
 #[derive(Clone, Deserialize)]
 struct Target {
+    kind: Vec<String>,
     src_path: PathBuf,
 }
 
@@ -89,7 +90,10 @@ impl<'a> Graph<'a> {
                 self.shared.insert(folder.join(name));
             }
             for name in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"] {
-                self.patches.extend(patches(folder, name)?);
+                let Some(table) = table(&folder.join(name))? else { continue };
+                ensure!(!table.contains_key("include"), "{}: with `crates`, `include` isn't supported", folder.join(name).display());
+                self.patches.extend(patches(&table).iter().map(|p| normal(&folder.join(p))));
+                self.shared.extend(sources(&table).iter().map(|p| normal(&folder.join(p))));
             }
         }
         let mut names = BTreeMap::new();
@@ -122,7 +126,29 @@ impl<'a> Graph<'a> {
                 continue;
             }
             if !self.packages.contains_key(&folder) {
-                self.load(&folder.join("Cargo.toml"))?;
+                // Most crates outside the workspace say all there is to know. Cargo takes a while, and refuses one that is
+                // below the workspace and not in it, though it builds it as a dependency.
+                let manifest = folder.join("Cargo.toml");
+                match table(&manifest)? {
+                    Some(table) if !inherits(&table) => {
+                        for path in paths(&table) {
+                            let path = normal(&folder.join(path));
+                            if path.join("Cargo.toml").exists() {
+                                todo.push(path);
+                            } else {
+                                found.insert(place(&path, path.extension().is_some_and(|e| e == "rs")));
+                            }
+                        }
+                        found.insert(folder);
+                        continue;
+                    }
+                    Some(_) => _ = self.load(&manifest)?,
+                    // It was taken away. Cargo will say so, if the check runs.
+                    None => {
+                        found.insert(folder);
+                        continue;
+                    }
+                }
             }
             let package = self.packages.get(&folder).with_context(|| format!("cargo metadata doesn't know {}", folder.display()))?;
             // Cargo builds the dev-dependencies of the crates it tests only.
@@ -131,11 +157,16 @@ impl<'a> Graph<'a> {
             if folder == self.top {
                 // All of the repository is below this one. Only its code counts, and the rest needs a rule.
                 found.extend(["src", "tests", "benches", "examples", "build.rs"].map(|name| folder.join(name)));
-                for target in &package.targets {
-                    let parent = target.src_path.parent().filter(|p| *p != folder);
-                    found.insert(parent.unwrap_or(&target.src_path).to_owned());
+            }
+            for target in &package.targets {
+                let path = normal(&target.src_path);
+                if folder == self.top || !path.starts_with(&folder) {
+                    // A build script at the top is usual, and has no modules beside it.
+                    let alone = target.kind.iter().any(|k| k == "custom-build") && path.parent() == Some(self.top);
+                    found.insert(place(&path, !alone));
                 }
-            } else {
+            }
+            if folder != self.top {
                 found.insert(folder);
             }
         }
@@ -146,26 +177,69 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// The folders that a manifest or a cargo config puts in place of dependencies.
-fn patches(folder: &Path, name: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let file = folder.join(name);
-    let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-    };
-    let table: toml::Table = text.parse().with_context(|| format!("{}", file.display()))?;
-    let tables = |v: &toml::Value| v.as_table().map_or_default(|t| t.values().cloned().collect::<Vec<_>>());
-    let mut entries: Vec<toml::Value> = table.get("patch").map_or_default(tables).iter().flat_map(tables).collect();
-    entries.extend(table.get("replace").map_or_default(tables));
-    let mut found: Vec<PathBuf> = entries.iter().filter_map(|e| e.get("path")?.as_str()).map(PathBuf::from).collect();
-    if let Some(paths) = table.get("paths").and_then(toml::Value::as_array) {
-        found.extend(paths.iter().filter_map(toml::Value::as_str).map(PathBuf::from));
+/// What to watch for a file that a crate is built from: the folder, if modules can be beside it.
+fn place(path: &Path, modules: bool) -> PathBuf {
+    path.parent().filter(|_| modules).unwrap_or(path).to_owned()
+}
+
+/// Without `..` and `.`, also where nothing is there any more.
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => _ = out.pop(),
+            Component::CurDir => {}
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// A TOML file, if it is there.
+fn table(file: &Path) -> anyhow::Result<Option<toml::Table>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => text.parse().with_context(|| format!("{}", file.display())).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
+/// Whether a manifest takes anything from its workspace's.
+fn inherits(table: &toml::Table) -> bool {
+    table.iter().any(|(key, value)| match value {
+        toml::Value::Boolean(true) => key == "workspace",
+        toml::Value::Table(table) => inherits(table),
+        _ => false,
+    })
+}
+
+/// Every path in a manifest that may lead to a dependency or a source file.
+fn paths(table: &toml::Table) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (key, value) in table {
+        match value {
+            toml::Value::String(path) if key == "path" || key == "build" => found.push(path.as_str()),
+            // Cargo builds these of the crates it tests only.
+            toml::Value::Table(_) if key == "dev-dependencies" || key == "dev_dependencies" => {}
+            toml::Value::Table(table) => found.extend(paths(table)),
+            toml::Value::Array(values) => found.extend(values.iter().filter_map(toml::Value::as_table).flat_map(paths)),
+            _ => {}
+        }
     }
     found
-        .iter()
-        .map(|p| folder.join(p))
-        .filter(|p| p.exists())
-        .map(|p| p.canonicalize().with_context(|| format!("resolve {}", p.display())))
-        .collect()
+}
+
+/// Folders that cargo's settings put in place of a registry, as `cargo vendor` does.
+fn sources(table: &toml::Table) -> Vec<&str> {
+    let sources = table.get("source").and_then(toml::Value::as_table).into_iter().flat_map(toml::Table::values);
+    sources.flat_map(|s| ["directory", "local-registry"].into_iter().filter_map(|key| s.get(key)?.as_str())).collect()
+}
+
+/// The folders that a manifest or cargo's settings put in place of dependencies.
+fn patches(table: &toml::Table) -> Vec<&str> {
+    let tables = |key| table.get(key).and_then(toml::Value::as_table).into_iter().flat_map(toml::Table::values);
+    let patch = tables("patch").filter_map(toml::Value::as_table).flat_map(toml::Table::values);
+    let found = patch.chain(tables("replace")).filter_map(|e| e.get("path")?.as_str());
+    let list = table.get("paths").and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str);
+    found.chain(list).collect()
 }

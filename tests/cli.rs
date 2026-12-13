@@ -855,7 +855,7 @@ fn workspace(name: &str, config: &str) -> PathBuf {
     package("crates/app", app);
     package(
         "crates/shared",
-        "[dependencies]\ndeep = { path = '../deep' }\n[dev-dependencies]\nothers-tests = { path = '../others-tests' }\n",
+        "[build-dependencies]\ndeep = { path = '../deep' }\n[dev-dependencies]\nothers-tests = { path = '../others-tests' }\n",
     );
     for name in ["renamed", "optional", "windows-only", "gen", "testkit", "deep", "others-tests", "lone"] {
         package(&format!("crates/{name}"), "");
@@ -885,7 +885,7 @@ fn runs<'a>(root: &Path, name: &str, files: &[&'a str]) -> Vec<&'a str> {
 fn a_check_runs_for_every_crate_it_builds_from() {
     let root =
         workspace("crates", "nothing = ['**']\n[check.app]\ncrates = ['app']\npaths = ['app.txt']\n[check.lone]\ncrates = ['lone']\n");
-    let shared = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml"];
+    let shared = ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml"];
     let app = [
         "app.txt",
         "crates/app/src/lib.rs",
@@ -953,11 +953,17 @@ fn a_package_at_the_top_has_only_its_code() {
     std::fs::write(root.join("odd/main.rs"), "fn main() {}").expect("write");
     let manifest = "[package]\nname = 'top'\nversion = '0.1.0'\nedition = '2024'\n[[bin]]\nname = 'odd'\npath = 'odd/main.rs'\n";
     std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
-    std::fs::write(root.join("ci-verdict.toml"), "nothing = ['docs/**', 'odd/**']\n[check.top]\ncrates = ['top']\n").expect("write");
-    let files = ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "docs/a.md", "data.bin"];
-    assert_eq!(runs(&root, "top", &files), ["src/a/b.rs", "tests/gone.rs", "build.rs", "odd/other.rs", "Cargo.lock", "data.bin"]);
-    let (_, out, _) = plan_paths(&root, "data.bin\n", &[], None);
-    assert!(out.contains("nothing in the config covers data.bin"), "{out}");
+    std::fs::write(root.join("ci-verdict.toml"), "nothing = ['**/*.*']\n[check.top]\ncrates = ['top']\n").expect("write");
+    let code = ["src/a/b.rs", "tests/gone.rs", "benches/a.rs", "examples/a.rs", "build.rs", "odd/other.rs", "Cargo.lock", "data"];
+    assert_eq!(runs(&root, "top", &[&code[..], &["docs/a.md"]].concat()), code);
+    let (_, out, _) = plan_paths(&root, "data\n", &[], None);
+    assert!(out.contains("nothing in the config covers data"), "{out}");
+    // A build script has no modules beside it, but a library does, and then that is every file.
+    write(&root, "build.rs", "fn main() {}");
+    assert_eq!(runs(&root, "top", &["docs/a.md"]).len(), 0);
+    write(&root, "Cargo.toml", &format!("{manifest}[lib]\npath = 'lib.rs'\n"));
+    write(&root, "lib.rs", "");
+    assert_eq!(runs(&root, "top", &["docs/a.md"]), ["docs/a.md"]);
 }
 
 #[test]
@@ -984,4 +990,172 @@ fn crates_are_followed_out_of_their_place() {
     }
     let files = ["vendor/unused/src/lib.rs", "vendor/ext/src/lib.rs", "crates/app/src/lib.rs"];
     assert_eq!(runs(&root, "lone", &files), files[..2]);
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    let file = root.join(path);
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(file, text).expect("write");
+}
+
+fn append(root: &Path, path: &str, text: &str) {
+    let old = std::fs::read_to_string(root.join(path)).expect("read");
+    write(root, path, &(old + text));
+}
+
+const APP_AND_LONE: &str = "nothing = ['**']\n[check.app]\ncrates = ['app']\n[check.lone]\ncrates = ['lone']\n";
+
+#[test]
+fn sources_outside_the_folder_of_their_crate_count() {
+    let root = workspace("crates_sources", APP_AND_LONE);
+    // Of a member, of a member's dependency, and of a crate outside the workspace.
+    write(&root, "crates/shared/Cargo.toml", "[package]\nname = 'shared'\nversion = '0.1.0'\nbuild = '../../common/shared/build.rs'\n");
+    write(&root, "common/shared/build.rs", "fn main() {}");
+    append(
+        &root,
+        "crates/lone/Cargo.toml",
+        "[lib]\npath = '../../common/lone/lib.rs'\n[dependencies]\next = { path = '../../vendor/ext' }\n",
+    );
+    write(&root, "common/lone/lib.rs", "");
+    let ext = "[package]\nname = 'ext'\nversion = '0.1.0'\nbuild = '../../common/ext/build.rs'\n[[bin]]\nname = 'ext'\npath = '../../common/bin/a.rs'\n\
+        [dev-dependencies]\nunused = { path = '../unused' }\n";
+    write(&root, "vendor/ext/Cargo.toml", ext);
+    let files = ["common/shared/mod.rs", "common/ext/mod.rs", "common/bin/mod.rs", "common/lone/mod.rs", "vendor/unused/src/lib.rs"];
+    assert_eq!(runs(&root, "app", &files), files[..3]);
+    assert_eq!(runs(&root, "lone", &files), files[1..4]);
+}
+
+#[test]
+fn a_crate_that_takes_the_place_of_another_counts_also_when_it_is_gone() {
+    let root = workspace("crates_patch_gone", APP_AND_LONE);
+    git(&root, &["rm", "-qr", "vendor/regex"]);
+    git(&root, &["commit", "-qm", "two"]);
+    let (code, out) = ci_verdict(&root, &["plan", "--base", "HEAD^"]);
+    assert_eq!((code, out.matches("\"run\":true").count()), (Some(0), 2), "{out}");
+
+    // Cargo builds a patch below the workspace that isn't in it, but has no metadata for it.
+    let root = workspace("crates_patch_below", APP_AND_LONE);
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read").replace("exclude = ['vendor']\n", "");
+    write(&root, "Cargo.toml", &manifest);
+    append(&root, "vendor/regex/Cargo.toml", "[dependencies]\nunused = { path = '../unused' }\n");
+    let files = ["vendor/regex/src/lib.rs", "vendor/unused/src/lib.rs", "README.md"];
+    assert_eq!(runs(&root, "lone", &files), files[..2]);
+}
+
+#[test]
+fn every_way_to_replace_a_dependency_counts() {
+    let vendored = "[source.crates-io]\nreplace-with = 'v'\n[source.v]\n";
+    for (n, (file, text)) in [
+        ("Cargo.toml", "[replace]\n'log:0.4.0' = { path = 'vendor/unused' }\n".to_owned()),
+        (".cargo/config", "[patch.'https://example.com/a']\nlog = { path = 'vendor/unused' }\n".to_owned()),
+        (".cargo/config.toml", "paths = ['vendor/unused']\n".to_owned()),
+        (".cargo/config.toml", format!("{vendored}directory = 'vendor'\n")),
+        (".cargo/config.toml", format!("{vendored}local-registry = 'vendor'\n")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = workspace(&format!("crates_replace_{n}"), APP_AND_LONE);
+        let before = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        // Cargo takes only one of them in a manifest.
+        let before = if text.contains("[replace]") { before.split("[patch").next().expect("split").to_owned() } else { before };
+        write(&root, file, &(before + &text));
+        assert_eq!(runs(&root, "lone", &["vendor/unused/src/lib.rs", "README.md"]), ["vendor/unused/src/lib.rs"], "{file} {text}");
+    }
+}
+
+#[test]
+fn what_cannot_be_followed_is_an_error() {
+    let refused = |root: &Path, args: &[&str], why: &str| {
+        let (code, out, err) = ci_verdict_err(root, &[&["plan", "--base", "HEAD"], args].concat());
+        assert!(code == Some(2) && out.is_empty() && err.contains(why), "{err}");
+    };
+    let root = workspace("crates_refused", APP_AND_LONE);
+    // The checkout has the manifests of one commit only.
+    write(&root, "crates/lone/src/lib.rs", "// two");
+    git(&root, &["commit", "-qam", "two"]);
+    refused(&root, &["--head", "HEAD^"], "isn't --head HEAD^");
+    refused(&root, &["--head", "gone"], "git rev-parse");
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD^", "--head", "HEAD"]).0, Some(0));
+    write(&root, ".cargo/config.toml", "include = ['more.toml']\n");
+    refused(&root, &[], "`include` isn't supported");
+    write(&root, ".cargo/config.toml", "[patch\n");
+    refused(&root, &[], "config.toml");
+    write(&root, ".cargo/config.toml", "");
+    write(&root, "vendor/ext/Cargo.toml", "[package\n");
+    refused(&root, &[], "ext/Cargo.toml");
+    std::fs::write(root.join("vendor/ext/Cargo.toml"), b"# \xff").expect("write");
+    refused(&root, &[], "read ");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_from_a_pipe_names_the_crates_at_the_top() {
+    let root = workspace("crates_pipe", APP_AND_LONE);
+    let config = std::fs::File::open(root.join("ci-verdict.toml")).expect("open");
+    let mut plan = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    plan.args(["plan", "--base", "HEAD", "--config", "/dev/stdin"]).current_dir(&root).stdin(config);
+    assert_eq!(plan.output().expect("run").status.code(), Some(0));
+}
+
+#[test]
+fn a_workspace_below_the_top_has_the_settings_above_it() {
+    let root = files_repo("crates_below", &["README.md"]);
+    write(&root, "rust/Cargo.toml", "[workspace]\nmembers = ['a', 'b']\n[workspace.package]\nedition = '2021'\n");
+    let package = |name: &str, rest: &str| format!("[package]\nname = '{name}'\nversion = '0.1.0'\n{rest}");
+    for (path, text) in [
+        ("rust/a", package("a", "[dependencies]\nc = { path = '../../other/c' }\n")),
+        ("rust/b", package("b", "")),
+        ("other/c", package("c", "edition.workspace = true\n[dependencies]\nd.workspace = true\n")),
+        ("other/d", package("d", "")),
+    ] {
+        write(&root, &format!("{path}/Cargo.toml"), &text);
+        write(&root, &format!("{path}/src/lib.rs"), "");
+    }
+    write(&root, "other/Cargo.toml", "[workspace]\nmembers = ['c', 'd']\npackage.edition = '2021'\ndependencies.d = { path = 'd' }\n");
+    write(&root, "rust/ci-verdict.toml", "nothing = ['**']\n[check.a]\ncrates = ['a']\n");
+    let plan = |config: &str, stdin: &str, dir: &Path| {
+        let args = ["plan", "--paths", "list", "--each", "--config", config];
+        write(dir, "list", stdin);
+        ci_verdict_err(dir, &args)
+    };
+    let files =
+        ["rust-toolchain.toml", ".cargo/config.toml", "other/Cargo.toml", "other/c/src/lib.rs", "other/d/src/lib.rs", "rust/Cargo.lock"];
+    let others = ["rust/b/src/lib.rs", "README.md"];
+    let list = [&files[..], &others].concat().join("\n") + "\n";
+    for (dir, config) in [(root.clone(), "rust/ci-verdict.toml"), (root.join("rust"), "ci-verdict.toml")] {
+        let (code, out, err) = plan(config, &list, &dir);
+        assert_eq!((code, out.matches("\"run\":true").count()), (Some(0), files.len()), "{out}{err}");
+    }
+}
+
+/// A `cargo` that can't read the manifests outside the repository, as one that is too old.
+#[cfg(unix)]
+#[test]
+fn the_toolchain_of_the_repository_is_asked_last() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = workspace("crates_old_cargo", APP_AND_LONE);
+    let bin = root.with_file_name("crates_old_cargo_bin");
+    let _ = std::fs::remove_dir_all(&bin);
+    let real = env!("CARGO");
+    let old = format!(
+        "#!/bin/sh\npwd >> '{0}/asked'\n[ \"$(pwd)\" != / ] || [ ! -e '{0}/old' ] || {{ echo too old >&2; exit 101; }}\nexec '{real}' \"$@\"\n",
+        bin.display()
+    );
+    write(&bin, "cargo", &old);
+    std::fs::set_permissions(bin.join("cargo"), PermissionsExt::from_mode(0o755)).expect("chmod");
+    let path = std::env::join_paths([bin.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))))
+        .expect("join");
+    let asked = || {
+        let out =
+            Command::new(env!("CARGO_BIN_EXE_ci-verdict")).args(["plan", "--base", "HEAD"]).current_dir(&root).env("PATH", &path).output();
+        let out = out.expect("run");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asked = std::fs::read_to_string(bin.join("asked")).expect("read");
+        std::fs::remove_file(bin.join("asked")).expect("remove");
+        asked.lines().map(|l| l == "/").collect::<Vec<_>>()
+    };
+    assert_eq!(asked(), [true], "one call, though there are crates outside the workspace");
+    write(&bin, "old", "");
+    assert_eq!(asked(), [true, false]);
 }

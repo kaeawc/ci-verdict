@@ -54,11 +54,14 @@ paths = ["scripts/mobile/**"]
 ```
 
 It runs when a file changes in the folder of `store`, or of a crate that it or its tests depend on, however far down. A
-change to the workspace's `Cargo.toml` or `Cargo.lock`, to the toolchain file or to `.cargo/` runs every check with `crates`.
-A new dependency needs no change to the config. The names come from the `Cargo.toml` beside the config, through `cargo
-metadata`, which needs no network. What the code reads from elsewhere, with `include_str!` for example, still needs a path. Of a
-package at the top of the repository only the code counts (`src`, `tests`, `benches`, `examples`, `build.rs` and its targets'
-folders), and its other files need a rule.
+change to the workspace's `Cargo.toml` or `Cargo.lock`, to the toolchain file, to `.cargo/` or to vendored or patched crates
+runs every check with `crates`. A new dependency needs no change to the config. The names come from the `Cargo.toml` beside the
+config, through `cargo metadata --offline`. If the `cargo` on the PATH is too old for it, the toolchain that the repository
+pins is asked, and rustup may then install that first.
+
+Some things still need a path: what the code reads from another folder, with `include_str!`, `#[path]` or a link, and the manifest of
+a crate that isn't built but is in the workspace, if an error in it should run the check. Of a package at the top of the repository only
+the code counts (`src`, `tests`, `benches`, `examples`, `build.rs` and its targets' folders), and its other files need a rule.
 
 A job can decide for itself in its first step. `--check` prints `rust=true` or `rust=false`, appends the same line to
 the file `$GITHUB_OUTPUT` names, and gives the reason on stderr. A pull request checkout is the merge commit, so the
@@ -158,7 +161,7 @@ step that reported an error said: its first errors, or its last lines. A log fro
 
 ## Limits
 
-- `crates` reads the manifests of the checkout, so check out the commit that `--head` names.
+- `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
 
 ## License
