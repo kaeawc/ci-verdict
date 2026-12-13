@@ -80,6 +80,17 @@ commit: if it fails there too, something outside the repository changed and no m
 nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
+A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
+
+```bash
+gh pr list --state merged --limit 100 --json number,mergeCommit,statusCheckRollup > prs.json
+ci-verdict main --base <last green sha> --log rust=rust.log --prs prs.json
+```
+
+Each merge then says whether the failed job passed on its pull request, and names the merges that run can't have had. There
+can be more: the run may have used an older main than the start of the job shows. A job that passed by skipping its steps
+counts as passed.
+
 If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
 report says so and adds a command for the whole job. If no test is listed, it shows what each
 step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.

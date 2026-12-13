@@ -10,6 +10,8 @@ use anyhow::ensure;
 pub(crate) struct Commit {
     pub(crate) sha: String,
     pub(crate) subject: String,
+    /// How it passed on its pull request.
+    pub(crate) notes: Vec<String>,
 }
 
 /// The log of one failed job.
@@ -331,6 +333,9 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     let mut out = String::from("## Main is red\n\n");
     if let [only] = commits {
         let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), only.subject);
+        if !only.notes.is_empty() {
+            let _ = writeln!(out, "\n- {}", only.notes.join("\n- "));
+        }
         out.push_str(&first);
         out.push_str("\nThen run the commands below on the merge. A failure confirms it. ");
         out.push_str("A pass means the failure is flaky, or its cause is outside the range.\n");
@@ -338,6 +343,9 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
         let _ = writeln!(out, "{} merges in the range, newest first:\n", commits.len());
         for c in commits {
             let _ = writeln!(out, "- `{}` {}", short(&c.sha), c.subject);
+            for note in &c.notes {
+                let _ = writeln!(out, "  - {note}");
+            }
         }
         out.push_str(&first);
         let _ = writeln!(
@@ -381,7 +389,7 @@ mod tests {
 
     fn commits(n: usize) -> Vec<Commit> {
         // Newest first, like git log.
-        (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}") }).collect()
+        (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}"), notes: Vec::new() }).collect()
     }
 
     fn log(job: &str, text: &str) -> Log {

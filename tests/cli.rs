@@ -114,6 +114,65 @@ fn main_names_the_merges_and_the_command_that_reruns_each_failed_test() {
 }
 
 #[test]
+fn main_says_how_old_main_was_when_each_pull_request_passed() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("main_prs");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let ids: Vec<String> = (1..=5)
+        .map(|hour| {
+            let date = format!("2026-01-01T0{hour}:00:00Z");
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+            let made = Command::new("git")
+                .args(id)
+                .args(["commit", "-q", "--allow-empty", "-m", &format!("c{hour}")])
+                .env("GIT_COMMITTER_DATE", &date)
+                .current_dir(&root)
+                .status();
+            assert!(made.expect("git").success());
+            let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        })
+        .collect();
+    let pr = |number: usize, checks: &str| {
+        format!(r#"{{"number":{number},"mergeCommit":{{"oid":"{}"}},"statusCheckRollup":[{checks}]}}"#, ids[number - 1])
+    };
+    let rust = |conclusion: &str, time: &str| format!(r#"{{"name":"rust","conclusion":"{conclusion}","startedAt":"2026-01-01T{time}Z"}}"#);
+    let json = [pr(5, &rust("SUCCESS", "02:30:00")), pr(4, &rust("SUCCESS", "03:30:00")), pr(3, &rust("SKIPPED", "02:30:00")), pr(1, "")];
+    std::fs::write(root.join("prs.json"), format!("[{}]", json.join(","))).expect("write");
+    std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
+    let main = |base: &str, prs: &str| ci_verdict_err(&root, &["main", "--base", base, "--log", "rust=rust.log", "--prs", prs]);
+
+    let (code, out, err) = main(&ids[0], "prs.json");
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let s = |i: usize| &ids[i - 1][..7];
+    let want = format!(
+        "- `{}` c5\n  - `rust` passed on pull request 5, on a main at least 2 merges older, without `{}`, `{}`\n\
+         - `{}` c4\n  - `rust` passed on pull request 4, and no merge came between that run and this one\n\
+         - `{}` c3\n  - `rust` didn't pass on pull request 3: skipped\n\
+         - `{}` c2\n  - not the merge of a pull request in the list\n",
+        s(5),
+        s(4),
+        s(3),
+        s(4),
+        s(3),
+        s(2)
+    );
+    assert!(out.contains(&want), "{out}\nwant {want}");
+    // One merge.
+    let (_, out, _) = main(&ids[3], "prs.json");
+    assert!(out.contains("only merge") && out.contains("\n- `rust` passed on pull request 5, on a main"), "{out}");
+
+    // Nothing to say is an error, not a quiet report.
+    std::fs::write(root.join("other.json"), format!("[{}]", pr(1, ""))).expect("write");
+    std::fs::write(root.join("bad.json"), format!("[{}]", pr(5, &rust("SUCCESS", "x")))).expect("write");
+    for file in ["other.json", "bad.json", "gone.json", "rust.log"] {
+        let (code, out, err) = main(&ids[0], file);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{file}: {err}");
+    }
+}
+
+#[test]
 fn main_reads_the_merges_whatever_git_is_set_to_show() {
     let (root, ids) = history("main_signatures");
     // A signed commit, with a signature nobody can check: git then prints `No signature` before it.
