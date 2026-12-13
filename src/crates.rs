@@ -102,6 +102,13 @@ impl Graph {
     /// An error if git has this missing file, or a link or submodule where it would be. Then what it says is unknown, and not
     /// gone. `below` keeps git's answer short.
     fn not_left_out(&self, file: &Path, below: Option<&Path>) -> anyhow::Result<()> {
+        // A link that can be followed isn't what is missing.
+        let real =
+            file.parent().and_then(|folder| folder.canonicalize().ok()).zip(file.file_name()).map(|(folder, name)| folder.join(name));
+        let (file, below) = match &real {
+            Some(real) if real != file => (real.as_path(), below.and(real.parent())),
+            _ => (file, below),
+        };
         let Ok(path) = file.strip_prefix(&self.top) else { return Ok(()) };
         // From the top: with GIT_DIR set, git takes the folder it starts in for that.
         let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];

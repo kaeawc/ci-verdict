@@ -18,6 +18,12 @@ cargo install --locked ci-verdict    # from source
 Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
 (x86-64 and arm64, static) and macOS (arm64), with a `.sha256` next to each.
 
+In GitHub Actions, one step puts the released binary on the PATH, with its checksum checked:
+
+```yaml
+- uses: kaeawc/ci-verdict@<full commit id>
+```
+
 ## Use
 
 List the checks and the paths they cover in `ci-verdict.toml`:
@@ -151,6 +157,27 @@ If a log shows no failed test, or something may have failed that isn't listed (a
 report says so and adds a command for the whole job. If no test is listed, it shows what each
 step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
 
+In GitHub Actions, one step does all of this and adds the report to the run's summary. Put it last in a job that needs
+the others:
+
+```yaml
+ci:
+  if: always()
+  needs: [rust, policy]
+  runs-on: ubuntu-latest
+  permissions:
+    contents: read
+    actions: read
+  steps:
+    # ... the step that fails if a job it needs did
+    - if: failure() && github.event_name == 'push'
+      uses: kaeawc/ci-verdict/red-main@<full commit id>
+```
+
+It compares with the newest green push to the default branch, and for a push to another branch it only warns. While main is
+green, ci-verdict isn't downloaded. The commands it prints name each job as GitHub shows it, so that has to be what the workflow's
+`job` input takes.
+
 ## As a library
 
 The same decisions without git, files or a process to start:
@@ -172,8 +199,9 @@ cargo add ci-verdict --no-default-features
 
 ## Limits
 
-- For more than 1 MB of changed paths everything runs, and for less with a large config: 100 kB for 5 kB of patterns and
-  names. A config can have 1000 of them, and 64 kB.
+- A plan takes at most 10 million steps, and past that everything runs. Each byte of a changed path takes one for each place in the
+  patterns that the path can still be at, which is a few, unless a pattern is made to be slow.
+- A config can have 1000 checks, patterns and crates, and 64 kB of them.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
 

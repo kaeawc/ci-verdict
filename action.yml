@@ -1,0 +1,10 @@
+name: ci-verdict
+description: Puts ci-verdict on the PATH, from its release and with its checksum checked.
+branding:
+  icon: check-circle
+  color: green
+runs:
+  using: composite
+  steps:
+    - run: '"$GITHUB_ACTION_PATH/scripts/install.sh"'
+      shell: bash

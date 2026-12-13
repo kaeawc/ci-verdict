@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
-      - uses: kaeawc/ci-setup@b4eaa891241a77940739a1e4585c0252018c8d7a # v0.1.0
+      - uses: kaeawc/ci-setup@1c8b2a2177016a0659cbd1f4195477ceb609ba4c # v0.2.0
         id: setup
         continue-on-error: true
         with:
@@ -69,18 +69,18 @@ jobs:
           TEST: ${{ inputs.test }}
       # The library alone, as a program that links it builds it.
       - if: ${{ !inputs.test }}
-        run: cargo test --doc --locked --no-default-features --profile ci
-      - if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+        run: cargo test --locked --no-default-features --profile ci
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.toolchain-path }}
           key: ${{ steps.setup.outputs.toolchain-key }}
       # Only the dependencies. Every run compiles this crate, and a test could pass on files that an older run left.
-      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         run: |
           cargo clean --locked --profile ci -p ci-verdict
           rm -rf target/tmp
-      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.setup.outputs.deps-path }}
@@ -131,7 +131,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
       - run: cargo shear
       - run: '"$RUNNER_TEMP/actionlint"'
-      - run: zizmor --offline --quiet --min-severity medium .github/workflows
+      - run: zizmor --offline --quiet --min-severity medium .github/workflows action.yml red-main/action.yml
       - run: shellcheck scripts/*.sh
       - run: typos
 
@@ -149,7 +149,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: scripts
+          sparse-checkout: |
+            red-main
+            scripts
       - run: scripts/ci-result.sh
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -161,14 +163,4 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/v.tar.gz" https://github.com/kaeawc/ci-verdict/releases/download/v0.3.0/ci-verdict-x86_64-unknown-linux-musl-v0.3.0.tar.gz
-          echo "e4fea2bb1e03daf6afb3eb7baf3673b9c83d30697b5eb2fca8253d38a81b485f  $RUNNER_TEMP/v.tar.gz" | sha256sum --check --quiet
-          tar -xzf "$RUNNER_TEMP/v.tar.gz" -C "$RUNNER_TEMP" ci-verdict
-          PATH=$RUNNER_TEMP:$PATH scripts/red-main.sh
-        env:
-          WORKFLOW: ci.yml
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          GH_TOKEN: ${{ github.token }}
+        uses: ./red-main

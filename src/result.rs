@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::Plan;
 
 /// How a job ended: one entry of GitHub's `needs`, whose `outputs` don't matter here.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Job {
     result: String,
 }
@@ -36,20 +36,19 @@ pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
     let mut rows = String::new();
     for (name, check) in &plan.checks {
         let result = needs.get(name).map_or("missing", |j| j.result.as_str());
-        let name = code(name);
         match (check.run, result) {
             (true, "success") | (false, "success" | "skipped") => {}
-            (true, "skipped") => problems.push(format!("`{name}` was planned but skipped")),
-            (_, "missing") => problems.push(format!("`{name}` is in the plan but not in `needs`")),
-            (_, other) => problems.push(format!("`{name}`: {}", escaped(other))),
+            (true, "skipped") => problems.push(format!("{} was planned but skipped", code(name))),
+            (_, "missing") => problems.push(format!("{} is in the plan but not in `needs`", code(name))),
+            (_, other) => problems.push(format!("{}: {}", code(name), word(other))),
         }
         let planned = if check.run { "yes" } else { "no" };
-        let _ = writeln!(rows, "| `{name}` | {planned} | {} | {} |", escaped(result), escaped(&check.why));
+        let _ = writeln!(rows, "| {} | {planned} | {} | {} |", cell(name), word(result), cell(&check.why));
     }
     // Jobs the plan doesn't know, such as the one that made it, must not fail either.
     for (name, job) in needs.iter().filter(|(name, _)| !plan.checks.contains_key(*name)) {
         if job.result != "success" {
-            problems.push(format!("`{}`: {}", code(name), escaped(&job.result)));
+            problems.push(format!("{}: {}", code(name), word(&job.result)));
         }
     }
     if plan.checks.is_empty() {
@@ -66,23 +65,20 @@ pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
     Verdict { green: problems.is_empty(), summary: out }
 }
 
-/// Text that a stranger may have written, on one line and without markup.
-fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in visible(text).chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '|' | '[' | ']' | '`' | '*' | '_' | '\\' | '~' => out.extend(['\\', c]),
-            c => out.push(c),
-        }
-    }
-    out
+/// Text that a stranger may have written, between backticks: there, GitHub makes no link, mention or image of it. Nothing but a
+/// backtick ends it.
+fn code(text: &str) -> String {
+    format!("`{}`", visible(text).replace('`', "'"))
 }
 
-/// A name between backticks, in a table or not. Nothing but a backtick ends it there, and only `|` can be escaped.
-fn code(name: &str) -> String {
-    visible(name).replace('`', "'").replace('|', "\\|")
+/// The same in a table, where `|` would start the next cell.
+fn cell(text: &str) -> String {
+    code(text).replace('|', "\\|")
+}
+
+/// A result in GitHub's words is safe as it is.
+fn word(result: &str) -> String {
+    if matches!(result, "success" | "skipped" | "failure" | "cancelled" | "missing") { result.into() } else { cell(result) }
 }
 
 /// Without characters that end a line or make it read backwards.
@@ -106,7 +102,7 @@ mod tests {
         let (green, summary) =
             judge_json(r#"{"rust":{"result":"success","outputs":{}},"deny":{"result":"skipped"},"plan":{"result":"success"}}"#);
         assert!(green, "{summary}");
-        assert!(summary.contains("| `rust` | yes | success | a\\|b changed |"), "{summary}");
+        assert!(summary.contains("| `rust` | yes | success | `a\\|b changed` |"), "{summary}");
     }
 
     #[test]

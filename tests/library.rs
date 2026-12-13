@@ -49,22 +49,38 @@ fn a_check_with_crates_needs_their_folders() {
 }
 
 #[test]
-fn too_much_to_look_at_runs_everything() {
-    let small = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["a"]}}}"#);
-    let config = Config::new(small.clone()).expect("new");
-    let run = |config: &Config, changed: &[String]| config.plan(changed).checks["a"].clone();
-    // 10 bytes each, with one for the place in the list.
-    let many = |n: usize| (0..n).map(|i| format!("d/{i:07}")).collect::<Vec<_>>();
-    assert!(!run(&config, &many(100_000)).run);
-    let all = run(&config, &many(110_000));
-    assert!(all.run && all.why.contains("too many files"), "{}", all.why);
-    assert!(run(&config, &["x".repeat(2_000_000)]).run && !config.covers(&"x".repeat(2_000_000)));
+fn folders_that_can_never_match_are_refused() {
+    let with = |folder: &str| {
+        let named = settings(r#"{"nothing": ["**"], "check": {"app": {"crates": ["app"]}}}"#);
+        Config::with_crates(named, |_, _| Ok::<_, ci_verdict::Error>(vec!["b".into(), folder.into()]))
+    };
+    for odd in [".", "..", "./a", "/a", "../a", "a/../a", "a//b/.."] {
+        assert!(with(odd).expect_err(odd).to_string().contains("would never match"), "{odd}");
+    }
+    for folder in ["a", "a/", ""] {
+        assert!(with(folder).expect(folder).plan(&["a/src/lib.rs".into()]).checks["app"].run, "{folder:?}");
+    }
+}
 
-    // A large config leaves less for the paths.
-    let mut large = small;
-    large.full = vec!["f".repeat(50_000)];
-    let config = Config::new(large).expect("new");
-    assert!(!run(&config, &many(900)).run && run(&config, &many(1100)).run);
+#[test]
+fn a_path_that_git_would_not_write_runs_everything() {
+    let config = Config::new(settings(r#"{"nothing": ["**"], "check": {"docs": {"paths": ["docs/**"]}}}"#)).expect("new");
+    for odd in ["./docs/a.md", "/docs/a.md", "x/../docs/a.md", "docs/", "x//a", ""] {
+        let check = &config.plan(&["a".into(), odd.into()]).checks["docs"];
+        assert!(check.run && check.why.contains("isn't a path as git writes it"), "{odd:?}: {}", check.why);
+    }
+    assert!(!config.plan(&["...".into(), ".a/b..".into()]).checks["docs"].run);
+}
+
+#[test]
+fn too_much_to_look_at_runs_everything() {
+    let config = Config::new(settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["a"]}}}"#)).expect("new");
+    let run = |changed: &[String]| config.plan(changed).checks["a"].clone();
+    let many = |n: usize| (0..n).map(|i| format!("d/{i:07}")).collect::<Vec<_>>();
+    assert!(!run(&many(50_000)).run);
+    let all = run(&many(1_000_000));
+    assert!(all.run && all.why.contains("too long to look at"), "{}", all.why);
+    assert!(run(&["x".repeat(20_000_000)]).run && !config.covers(&"x".repeat(20_000_000)));
 }
 
 #[test]
@@ -85,6 +101,9 @@ fn a_config_that_costs_too_much_is_refused() {
         settings
     };
     assert!(refused(with(vec!["a".into(); 1000])).contains("more than 1000"));
+    let mut crates = with(Vec::new());
+    crates.check.get_mut("a").expect("a").crates = vec!["a".into(); 1000];
+    assert!(refused(crates).contains("more than 1000"));
     assert!(refused(with(vec!["a".repeat(70_000)])).contains("bytes"));
     // A parser that calls itself for each of these would end the process.
     assert!(refused(with(vec!["{".repeat(60_000)])).contains("nested"));
@@ -94,27 +113,28 @@ fn a_config_that_costs_too_much_is_refused() {
 }
 
 #[test]
-fn a_slow_pattern_does_not_meet_a_long_path() {
-    for pattern in [format!("*a{}", "?".repeat(60_000)), "*a".repeat(30_000)] {
+fn a_slow_pattern_ends() {
+    for pattern in [format!("*a{}", "?".repeat(60_000)), format!("*a{}", "?".repeat(20)), "*a".repeat(30_000), "{a?,*b}".repeat(8000)] {
         let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
         settings.full = vec![pattern];
         let config = Config::new(settings).expect("new");
         let path = |len: usize| (0..len).map(|i| if i * 7919 % 13 < 6 { 'a' } else { 'c' }).collect::<String>();
         let start = Instant::now();
-        assert!(!config.plan(&[path(8_000)]).checks["a"].run, "8 kB are looked at");
-        assert!(config.plan(&[path(200_000)]).checks["a"].run, "200 kB are not");
-        // Without the limit it is minutes, also in a release build.
+        assert!(!config.plan(&[path(15)]).checks["a"].run, "a short path is looked at");
+        assert!(config.plan(&[path(5_000_000)]).checks["a"].run, "a long one is not");
+        // A second in a debug build. Without the limit it is minutes, also in a release build.
         assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
     }
 }
 
 #[test]
-fn a_path_cannot_write_the_summary() {
+fn a_stranger_cannot_write_the_summary() {
     let config = Config::new(settings(r#"{"check": {"a`|b": {"paths": ["**"]}}}"#)).expect("new");
-    let plan = config.plan(&["x\n\n## Green\n![i](http://e) <b> `c` a|b \u{202e}".into()]);
-    let verdict = judge(&plan, &BTreeMap::from([("a`|b".to_owned(), Job::new("failure"))]));
+    let plan = config.plan(&["x\n\n## Green\n![i](www.e.com) @b `c` a|b \u{202e}".into()]);
+    let needs = BTreeMap::from([("a`|b".to_owned(), Job::new("bad\n|@b")), ("c`".to_owned(), Job::new("@d"))]);
+    let verdict = judge(&plan, &needs);
     assert!(!verdict.green);
-    assert_eq!(verdict.summary.lines().filter(|l| l.starts_with('#')).collect::<Vec<_>>(), ["## Red"]);
-    let row = r"| `a'\|b` | yes | failure | x\\n\\n## Green\\n!\[i\](http://e) &lt;b> \`c\` a\|b \\u{202e} changed |";
-    assert_eq!(verdict.summary.lines().last(), Some(row));
+    let lines: Vec<&str> = verdict.summary.lines().collect();
+    assert_eq!(lines[..5], ["## Red", "", r"- `a'|b`: `bad\n\|@b`", "- `c'`: `@d`", ""]);
+    assert_eq!(lines[7..], [r"| `a'\|b` | yes | `bad\n\|@b` | `x\n\n## Green\n![i](www.e.com) @b 'c' a\|b \u{202e} changed` |"]);
 }

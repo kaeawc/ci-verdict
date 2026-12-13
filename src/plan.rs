@@ -1,7 +1,7 @@
 //! Which checks a set of changed paths needs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,7 @@ const MAX_CONFIG: usize = 64 * 1024;
 /// Patterns and checks in a config.
 const MAX_ENTRIES: usize = 1000;
 /// What one plan may cost, in steps of [`Search`](crate::globs::Search).
-const MAX_STEPS: usize = 20_000_000;
+const MAX_STEPS: usize = 10_000_000;
 /// How much of a path a reason shows, in characters.
 const MAX_SHOWN: usize = 200;
 
@@ -127,8 +127,8 @@ impl Config {
     }
 
     /// [`Config::new`], and `find` says for each check that names crates which folders and files it needs, from the top of
-    /// the repository. It is given the name of the check and the crates. An empty path is all of the repository, and no path at
-    /// all is an error.
+    /// the repository. It is given the name of the check and the crates. An empty path is all of the repository. No path at all is an error, and
+    /// so is one that can't match, such as `./a` or `/a`.
     pub fn with_crates<E: From<Error>>(
         settings: Settings,
         mut find: impl FnMut(&str, &[String]) -> Result<Vec<PathBuf>, E>,
@@ -146,6 +146,10 @@ impl Config {
                 let found = find(&name, &c.crates)?;
                 if found.is_empty() {
                     return Err(Error(format!("check `{name}`: no folders for its crates, so it would never run")).into());
+                }
+                if let Some(odd) = found.iter().find(|f| f.components().any(|c| !matches!(c, Component::Normal(_)))) {
+                    let odd = odd.display();
+                    return Err(Error(format!("check `{name}`: `{odd}` isn't a path from the top, so it would never match")).into());
                 }
                 folders.push((place, Folders(found.into_iter().collect())));
             }
@@ -180,8 +184,9 @@ impl Config {
     /// Which checks the change of these paths needs. They are from the top of the repository, with `/`, and both names of a
     /// renamed file are in the list.
     ///
-    /// In doubt everything runs: without any path, for a path that nothing covers, and for a change that takes too many steps
-    /// to look at. Each byte of a path takes one for each place in the patterns that it can still be at.
+    /// In doubt everything runs: without any path, for a path that nothing covers or that git wouldn't write like this, such as
+    /// `./a`, and for a change that takes too many steps to look at. Each byte of a path takes one for each place in the
+    /// patterns that it can still be at. A backslash is part of a name, as it is for git.
     pub fn plan(&self, changed: &[String]) -> Plan {
         if changed.is_empty() {
             return self.all("no changed files found, so everything runs");
@@ -191,6 +196,9 @@ impl Config {
         // The first path that needs each check.
         let mut first = vec![None; self.checks.len()];
         for path in changed {
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                return self.all(&format!("{} isn't a path as git writes it, so everything runs", shown(path)));
+            }
             let Some(found) = search.find(path) else {
                 return self.all("the change takes too long to look at, so everything runs");
             };

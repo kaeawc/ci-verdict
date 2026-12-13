@@ -5,8 +5,9 @@ Decides which CI checks a change needs, and whether they all passed.
 ## Map
 
 - `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.
+- `src/globs.rs`: all patterns as one automaton that counts its steps. No cache: a stranger's pattern could fill it.
 - `src/lib.rs`: the library, for programs that link it. Its input can come from strangers, so each cost has a limit in
-  `src/plan.rs`, and `tests/library.rs` runs the worst that is let through.
+  `src/plan.rs`, and `tests/library.rs` tries them.
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
@@ -44,6 +45,8 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
+
+`scripts/binary.txt` pins the release that `action.yml` and `red-main/action.yml` install. Raise it after a release.
 
 ## Main is red
 
