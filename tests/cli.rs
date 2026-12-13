@@ -1018,11 +1018,23 @@ fn sources_outside_the_folder_of_their_crate_count() {
     );
     write(&root, "common/lone/lib.rs", "");
     let ext = "[package]\nname = 'ext'\nversion = '0.1.0'\nbuild = '../../common/ext/build.rs'\n[[bin]]\nname = 'ext'\npath = '../../common/bin/a.rs'\n\
-        [dev-dependencies]\nunused = { path = '../unused' }\n";
+        [target.'cfg(windows)'.dependencies]\nmetadata = { path = '../regex2' }\n[dev-dependencies]\nunused = { path = '../unused' }\n\
+        [package.metadata.tool]\npath = '../broken'\n";
     write(&root, "vendor/ext/Cargo.toml", ext);
-    let files = ["common/shared/mod.rs", "common/ext/mod.rs", "common/bin/mod.rs", "common/lone/mod.rs", "vendor/unused/src/lib.rs"];
-    assert_eq!(runs(&root, "app", &files), files[..3]);
-    assert_eq!(runs(&root, "lone", &files), files[1..4]);
+    write(&root, "vendor/broken/Cargo.toml", "name = {{name}}");
+    write(&root, "vendor/regex2/Cargo.toml", "[package]\nname = 'metadata'\nversion = '0.1.0'\nbuild = ['../../common/two/a.inc']\n");
+    write(&root, "common/two/a.inc", "");
+    let files = [
+        "common/shared/mod.rs",
+        "common/ext/mod.rs",
+        "common/bin/mod.rs",
+        "vendor/regex2/a.rs",
+        "common/two/mod.rs",
+        "common/lone/mod.rs",
+        "vendor/unused/src/lib.rs",
+    ];
+    assert_eq!(runs(&root, "app", &files), files[..5]);
+    assert_eq!(runs(&root, "lone", &files), files[1..6]);
 }
 
 #[test]
@@ -1158,4 +1170,51 @@ fn the_toolchain_of_the_repository_is_asked_last() {
     assert_eq!(asked(), [true], "one call, though there are crates outside the workspace");
     write(&bin, "old", "");
     assert_eq!(asked(), [true, false]);
+}
+
+#[test]
+fn a_manifest_that_git_has_and_the_checkout_lacks_is_an_error() {
+    let refused = |root: &Path| {
+        let (code, out, err) = ci_verdict_err(root, &["plan", "--base", "HEAD"]);
+        assert!(code == Some(2) && out.is_empty() && err.contains("git has it, but the checkout doesn't"), "{err}");
+    };
+    // Sparse: a dependency's manifest, then cargo's settings, which could name patches.
+    let root = workspace("crates_sparse", "nothing = ['**']\n[check.app]\ncrates = ['app']\n");
+    write(&root, ".cargo/config.toml", "");
+    git(&root, &["add", ".cargo"]);
+    git(&root, &["commit", "-qm", "two"]);
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/*", "!/vendor/ext-deep/"]);
+    refused(&root);
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/*", "!/.cargo/"]);
+    refused(&root);
+    git(&root, &["sparse-checkout", "disable"]);
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD"]).0, Some(0));
+    // A submodule that isn't checked out, which is what `actions/checkout` does.
+    git(&root, &["rm", "-qr", "vendor/ext"]);
+    git(&root, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/ext"]);
+    git(&root, &["commit", "-qm", "three"]);
+    std::fs::create_dir_all(root.join("vendor/ext")).expect("mkdir");
+    refused(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_lead_to_what_they_point_to() {
+    use std::os::unix::fs::symlink;
+    let root = workspace("crates_links", APP_AND_LONE);
+    // `..` is taken from where the link leads.
+    std::fs::create_dir_all(root.join("real/x")).expect("mkdir");
+    std::fs::rename(root.join("crates/lone"), root.join("real/x/lone")).expect("move");
+    symlink("../real/x/lone", root.join("crates/lone")).expect("link");
+    append(&root, "real/x/lone/Cargo.toml", "[lib]\npath = '../common/lib.rs'\n");
+    write(&root, "real/x/common/lib.rs", "");
+    assert_eq!(runs(&root, "lone", &["real/x/common/mod.rs", "README.md"]), ["real/x/common/mod.rs"]);
+    // The manifest of a crate outside the workspace, and of one in it.
+    for (name, path) in [("ext", "vendor/ext"), ("shared", "crates/shared")] {
+        std::fs::create_dir_all(root.join("manifests")).expect("mkdir");
+        std::fs::rename(root.join(path).join("Cargo.toml"), root.join("manifests").join(name)).expect("move");
+        symlink(format!("../../manifests/{name}"), root.join(path).join("Cargo.toml")).expect("link");
+    }
+    let files = ["manifests/ext", "manifests/shared", "manifests/other"];
+    assert_eq!(runs(&root, "app", &files), files[..2]);
 }

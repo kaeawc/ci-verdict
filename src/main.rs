@@ -202,7 +202,11 @@ fn find_crates(config: &mut Config, path: &Path, head: Option<&str>) -> anyhow::
         let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
         let (asked, here) = (tree(head)?, tree("HEAD")?);
         ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
-        ensure!(asked.stdout == here.stdout, "`crates` reads the manifests of the checkout, and that isn't --head {}", escaped(head));
+        ensure!(
+            asked.stdout == here.stdout,
+            "`crates` reads the manifests of the checkout, and that isn't --head {}. Leave --head out to judge the checkout",
+            escaped(head)
+        );
     }
     let folder = std::path::absolute(path)?.parent().context("a config without a folder")?.canonicalize()?;
     // A config from a pipe has no workspace beside it.

@@ -89,8 +89,18 @@ impl<'a> Graph<'a> {
             for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo"] {
                 self.shared.insert(folder.join(name));
             }
-            for name in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"] {
-                let Some(table) = table(&folder.join(name))? else { continue };
+            let settings = ["Cargo.toml", ".cargo/config.toml", ".cargo/config"];
+            // Asked by name, so that the answer is short. In a submodule, they came with the manifest.
+            let tracked = git(&[&["--literal-pathspecs", "ls-files", "-z", "--"], &settings[..]].concat(), folder)?;
+            for name in settings {
+                let Some(table) = table(&folder.join(name))? else {
+                    ensure!(
+                        !tracked.split('\0').any(|t| t == name),
+                        "{}: git has it, but the checkout doesn't",
+                        folder.join(name).display()
+                    );
+                    continue;
+                };
                 ensure!(!table.contains_key("include"), "{}: with `crates`, `include` isn't supported", folder.join(name).display());
                 self.patches.extend(patches(&table).iter().map(|p| normal(&folder.join(p))));
                 self.shared.extend(sources(&table).iter().map(|p| normal(&folder.join(p))));
@@ -103,6 +113,21 @@ impl<'a> Graph<'a> {
             self.packages.insert(folder, package);
         }
         Ok(names)
+    }
+
+    /// An error if git has this file, or a submodule where it would be. Then what it says is unknown, and not gone.
+    fn not_left_out(&self, file: &Path) -> anyhow::Result<()> {
+        let Ok(path) = file.strip_prefix(self.top) else { return Ok(()) };
+        for entry in git(&["ls-files", "-s", "-z"], self.top)?.split_terminator('\0') {
+            let (about, name) = entry.split_once('\t').context("git ls-files: no tab")?;
+            let left_out = Path::new(name) == path || (about.starts_with("160000 ") && path.starts_with(name));
+            ensure!(
+                !left_out,
+                "{}: git has it, but the checkout doesn't (`crates` needs every manifest, also in submodules)",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Everything that `crates` and their tests build from.
@@ -129,14 +154,15 @@ impl<'a> Graph<'a> {
                 // Most crates outside the workspace say all there is to know. Cargo takes a while, and refuses one that is
                 // below the workspace and not in it, though it builds it as a dependency.
                 let manifest = folder.join("Cargo.toml");
+                found.insert(manifest.clone());
                 match table(&manifest)? {
                     Some(table) if !inherits(&table) => {
-                        for path in paths(&table) {
-                            let path = normal(&folder.join(path));
-                            if path.join("Cargo.toml").exists() {
-                                todo.push(path);
+                        for path in paths("", &table) {
+                            let path = folder.join(path);
+                            if path.is_file() || path.extension().is_some_and(|e| e == "rs") {
+                                found.extend(places(&path, |_| true));
                             } else {
-                                found.insert(place(&path, path.extension().is_some_and(|e| e == "rs")));
+                                todo.push(normal(&path));
                             }
                         }
                         found.insert(folder);
@@ -145,6 +171,7 @@ impl<'a> Graph<'a> {
                     Some(_) => _ = self.load(&manifest)?,
                     // It was taken away. Cargo will say so, if the check runs.
                     None => {
+                        self.not_left_out(&manifest)?;
                         found.insert(folder);
                         continue;
                     }
@@ -158,13 +185,12 @@ impl<'a> Graph<'a> {
                 // All of the repository is below this one. Only its code counts, and the rest needs a rule.
                 found.extend(["src", "tests", "benches", "examples", "build.rs"].map(|name| folder.join(name)));
             }
+            // The manifest can be a link.
+            found.insert(folder.join("Cargo.toml"));
             for target in &package.targets {
-                let path = normal(&target.src_path);
-                if folder == self.top || !path.starts_with(&folder) {
-                    // A build script at the top is usual, and has no modules beside it.
-                    let alone = target.kind.iter().any(|k| k == "custom-build") && path.parent() == Some(self.top);
-                    found.insert(place(&path, !alone));
-                }
+                // A build script at the top is usual, and has no modules beside it.
+                let script = target.kind.iter().any(|k| k == "custom-build");
+                found.extend(places(&target.src_path, |path| !script || path.parent() != Some(self.top)));
             }
             if folder != self.top {
                 found.insert(folder);
@@ -177,9 +203,17 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// What to watch for a file that a crate is built from: the folder, if modules can be beside it.
-fn place(path: &Path, modules: bool) -> PathBuf {
-    path.parent().filter(|_| modules).unwrap_or(path).to_owned()
+fn git(args: &[&str], folder: &Path) -> anyhow::Result<String> {
+    let out = Command::new("git").arg("-C").arg(folder).args(args).output().context("start git")?;
+    ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What to watch for a file that a crate is built from: the folder, if modules can be beside it. `..` after a link leads
+/// elsewhere than the text says.
+fn places(path: &Path, modules: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let both = [Some(normal(path)), path.canonicalize().ok()];
+    both.into_iter().flatten().map(|p| p.parent().filter(|_| modules(&p)).unwrap_or(&p).to_owned()).collect()
 }
 
 /// Without `..` and `.`, also where nothing is there any more.
@@ -213,16 +247,19 @@ fn inherits(table: &toml::Table) -> bool {
     })
 }
 
-/// Every path in a manifest that may lead to a dependency or a source file.
-fn paths(table: &toml::Table) -> Vec<&str> {
+/// Every path in a manifest, or in its table `name`, that may lead to a dependency or a source file.
+fn paths<'a>(name: &str, table: &'a toml::Table) -> Vec<&'a str> {
     let mut found = Vec::new();
     for (key, value) in table {
         match value {
             toml::Value::String(path) if key == "path" || key == "build" => found.push(path.as_str()),
             // Cargo builds these of the crates it tests only.
             toml::Value::Table(_) if key == "dev-dependencies" || key == "dev_dependencies" => {}
-            toml::Value::Table(table) => found.extend(paths(table)),
-            toml::Value::Array(values) => found.extend(values.iter().filter_map(toml::Value::as_table).flat_map(paths)),
+            // For other tools.
+            toml::Value::Table(_) if name == "package" && key == "metadata" => {}
+            toml::Value::Table(table) => found.extend(paths(key, table)),
+            toml::Value::Array(values) if key == "build" => found.extend(values.iter().filter_map(toml::Value::as_str)),
+            toml::Value::Array(values) => found.extend(values.iter().filter_map(toml::Value::as_table).flat_map(|t| paths(key, t))),
             _ => {}
         }
     }
