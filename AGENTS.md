@@ -7,7 +7,6 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
-- `src/red.rs`: what to rerun when main is red, from the failed jobs' logs.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 

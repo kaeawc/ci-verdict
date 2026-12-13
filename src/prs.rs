@@ -26,12 +26,23 @@ struct Check {
     workflow_name: Option<String>,
     conclusion: Option<String>,
     started_at: Option<String>,
+    details_url: Option<String>,
 }
 
 impl Check {
     /// `job` is a check's name, or the part before the matrix values: `test` for `test (linux)`.
     fn is(&self, job: &str) -> bool {
         self.name.as_deref().and_then(|name| name.strip_prefix(job)).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+    }
+
+    /// The id of its run, which grows: `https://github.com/o/r/actions/runs/ID/job/..`.
+    fn run(&self) -> u64 {
+        let id = self.details_url.as_deref().and_then(|url| url.split_once("/actions/runs/")?.1.split('/').next());
+        id.and_then(|id| id.parse().ok()).unwrap_or(0)
+    }
+
+    fn result(&self) -> &str {
+        self.conclusion.as_deref().unwrap_or_default()
     }
 
     fn started(&self) -> &str {
@@ -67,25 +78,27 @@ pub(crate) fn knows(prs: &[Pr], job: &str) -> bool {
 impl Pr {
     /// What `job` did, for each workflow that has a job of that name. Of a matrix, a part that didn't pass counts.
     pub(crate) fn ran(&self, job: &str) -> Vec<(&str, Ran<'_>)> {
-        // A check is listed once for each run.
-        let mut last: BTreeMap<(&str, &str), &Check> = BTreeMap::new();
-        for check in self.status_check_rollup.iter().filter(|c| c.is(job)) {
-            let key = (check.workflow_name.as_deref().unwrap_or_default(), check.name.as_deref().unwrap_or_default());
-            let seen = last.entry(key).or_insert(check);
-            if check.started() > seen.started() {
-                *seen = check;
-            }
-        }
         let mut workflows: BTreeMap<&str, Vec<&Check>> = BTreeMap::new();
-        for ((workflow, _), check) in last {
-            workflows.entry(workflow).or_default().push(check);
+        for check in self.status_check_rollup.iter().filter(|c| c.is(job)) {
+            workflows.entry(check.workflow_name.as_deref().unwrap_or_default()).or_default().push(check);
+        }
+        for checks in workflows.values_mut() {
+            let last = checks.iter().map(|c| c.run()).max();
+            checks.retain(|c| Some(c.run()) == last);
+            if checks.iter().any(|c| c.name.as_deref() == Some(job)) {
+                checks.retain(|c| c.name.as_deref() == Some(job));
+            }
+            // A job that ran again is listed again. One that hasn't finished is the newest, and may have no start.
+            checks.sort_by_key(|c| (&c.name, c.result().is_empty(), c.started()));
+            checks.reverse();
+            checks.dedup_by_key(|c| &c.name);
         }
         workflows.into_iter().map(|(workflow, checks)| (workflow, verdict(&checks))).collect()
     }
 }
 
 fn verdict<'a>(checks: &[&'a Check]) -> Ran<'a> {
-    match checks.iter().map(|c| c.conclusion.as_deref().unwrap_or_default()).find(|c| *c != "SUCCESS") {
+    match checks.iter().map(|c| c.result()).find(|c| *c != "SUCCESS") {
         Some(other) => Ran::Ended(other),
         // The last to start can have had the newest main.
         None => Ran::Passed(checks.iter().map(|c| c.started()).max().unwrap_or_default()),
@@ -179,6 +192,28 @@ mod tests {
         assert_eq!(of(&[old.clone(), new.clone()]), format!("[{passed}]"));
         assert_eq!(of(&[new.clone(), old]), format!("[{passed}]"));
         assert_eq!(of(&[new, check("Release", "web", "SKIPPED", 3)]), format!(r#"[{passed}, ("Release", Ended("SKIPPED"))]"#));
+    }
+
+    #[test]
+    fn a_run_is_judged_whole() {
+        let of = |checks: &[String]| format!("{:?}", prs(checks)[1].ran("rust"));
+        let in_run = |run: u8, check: String| {
+            check.replacen('{', &format!(r#"{{"detailsUrl":"https://github.com/o/r/actions/runs/{run}/job/5","#), 1)
+        };
+        let passed = format!(r#"[("CI", Passed("{}"))]"#, at(2));
+        // The matrix had another name when it was skipped.
+        let skipped = in_run(1, check("CI", "rust (${{ matrix.x }})", "SKIPPED", 1));
+        let parts = [in_run(2, check("CI", "rust (a)", "SUCCESS", 2)), in_run(2, check("CI", "rust (b)", "SUCCESS", 2))];
+        assert_eq!(of(&[skipped, parts[0].clone(), parts[1].clone()]), passed);
+        // The job itself, not one that is only named like a part of it.
+        assert_eq!(of(&[check("CI", "rust", "SUCCESS", 2), check("CI", "rust (nightly)", "FAILURE", 2)]), passed);
+        // Started again, or not yet: nothing is known.
+        for start in ["null", r#""""#, r#""0001-01-01T00:00:00Z""#] {
+            let queued = format!(r#"{{"name":"rust","workflowName":"CI","conclusion":"","startedAt":{start}}}"#);
+            for queued in [queued.clone(), in_run(3, queued)] {
+                assert_eq!(of(&[in_run(0, check("CI", "rust", "SUCCESS", 2)), queued]), r#"[("CI", Ended(""))]"#);
+            }
+        }
     }
 
     #[test]
