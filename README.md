@@ -11,8 +11,8 @@ $ ci-verdict plan --base origin/main
 ## Install
 
 ```bash
-cargo binstall --git https://github.com/kaeawc/ci-verdict ci-verdict    # a prebuilt binary
-cargo install --locked --git https://github.com/kaeawc/ci-verdict       # from source
+cargo binstall ci-verdict            # a prebuilt binary
+cargo install --locked ci-verdict    # from source
 ```
 
 Each [release](https://github.com/kaeawc/ci-verdict/releases) has `ci-verdict-<target>-v<version>.tar.gz` for Linux
@@ -37,7 +37,25 @@ always = true
 ```
 
 `plan` prints one line of JSON with a reason for each check. **In doubt, everything runs:** a changed file that
-nothing in the config covers turns on every check.
+nothing in the config covers turns on every check. In a glob, `*` stops at `/` and `**` doesn't.
+
+A job can decide for itself in its first step. `--check` prints `rust=true` or `rust=false`, appends the same line to
+the file `$GITHUB_OUTPUT` names, and gives the reason on stderr. A pull request checkout is the merge commit, so the
+base is `HEAD^1`:
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 2
+  - id: plan
+    run: ci-verdict plan --base HEAD^1 --check rust
+  - if: steps.plan.outputs.rust == 'true'
+    run: cargo test
+```
+
+Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
+check name that isn't letters, digits, `_` and `-` is exit 2, never `false`.
 
 `result` compares that plan with what the jobs did, prints a Markdown summary, and is the one check to require:
 

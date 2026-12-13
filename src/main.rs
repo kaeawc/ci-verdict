@@ -5,6 +5,7 @@ mod red;
 mod result;
 
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -25,12 +26,19 @@ enum Cmd {
     /// Print the checks a change needs, each with the reason, as one line of JSON.
     Plan {
         /// The commit the change is compared with.
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        base: Option<String>,
+        /// Defaults to HEAD.
+        #[arg(long, conflicts_with = "all")]
+        head: Option<String>,
+        /// Run every check, without looking at git.
         #[arg(long)]
-        base: String,
-        #[arg(long, default_value = "HEAD")]
-        head: String,
+        all: bool,
         #[arg(long, default_value = "ci-verdict.toml")]
         config: PathBuf,
+        /// Print `NAME=true` or `NAME=false`, and append it to the file `$GITHUB_OUTPUT` names; the reason goes to stderr.
+        #[arg(long, value_name = "NAME")]
+        check: Option<String>,
     },
     /// Compare the plan with what the jobs did, and print a summary.
     Result {
@@ -68,11 +76,41 @@ fn main() -> ExitCode {
 
 fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     match command {
-        Cmd::Plan { base, head, config } => {
+        Cmd::Plan { base, head, all, config, check } => {
             let text = std::fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
             let config = Config::parse(&text).with_context(|| format!("{}", config.display()))?;
-            let plan = config.plan(&changed(&base, &head)?);
-            println!("{}", serde_json::to_string(&plan)?);
+            if check.is_some() {
+                // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
+                if let Some(name) = config.names().find(|n| !output_name(n)) {
+                    anyhow::bail!("check `{}` can't be an output name: use only letters, digits, `_` and `-`", escaped(name));
+                }
+            }
+            let plan = if all {
+                config.all()
+            } else {
+                let base = base.context("give --base or --all")?;
+                config.plan(&changed(&base, head.as_deref().unwrap_or("HEAD"))?)
+            };
+            match check {
+                None => println!("{}", serde_json::to_string(&plan)?),
+                Some(name) => {
+                    let Some(c) = plan.checks.get(&name) else {
+                        let names: Vec<&str> = plan.checks.keys().map(String::as_str).collect();
+                        anyhow::bail!("no check `{}` in the config; the checks are: {}", escaped(&name), names.join(", "));
+                    };
+                    let line = format!("{name}={}\n", c.run);
+                    if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
+                        // What an earlier command left without a newline would swallow the answer.
+                        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
+                        let text = if open_line { format!("\n{line}") } else { line.clone() };
+                        let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
+                        out.and_then(|mut f| f.write_all(text.as_bytes()))
+                            .with_context(|| format!("append to {}", Path::new(&file).display()))?;
+                    }
+                    print!("{line}");
+                    eprintln!("ci-verdict: {name}: {}", escaped(&c.why));
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Result { plan, needs } => {
@@ -91,15 +129,28 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// Whether GitHub takes `name` as the name of a step's output.
+fn output_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Text that can't give the GitHub runner a command: control characters are written out, so a path can't start a new
+/// line (`::cmd::`), and so is the older `##[cmd]`, which counts anywhere in a line.
+fn escaped(text: &str) -> String {
+    let text: String = text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect();
+    text.replace("##[", "##\\[")
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| format!("{}", path.display()))
 }
 
-/// Paths that differ between the two commits. A rename counts as both its paths.
+/// Paths that differ between the two commits. A rename counts as both its paths, and a submodule counts even if
+/// `.gitmodules` says to ignore it.
 fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
     let out = Command::new("git")
-        .args(["diff", "--name-only", "--no-renames", "-z", "--end-of-options", base, head, "--"])
+        .args(["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "--end-of-options", base, head, "--"])
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());

@@ -9,7 +9,12 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn ci_verdict(root: &Path, args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict")).args(args).current_dir(root).output().expect("run ci-verdict");
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(args)
+        .current_dir(root)
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .expect("run ci-verdict");
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -71,7 +76,12 @@ fn history(name: &str) -> (PathBuf, Vec<String>) {
 
 /// Like `ci_verdict`, with what it printed on stderr.
 fn ci_verdict_err(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict")).args(args).current_dir(root).output().expect("run ci-verdict");
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(args)
+        .current_dir(root)
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .expect("run ci-verdict");
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -152,4 +162,180 @@ fn main_cannot_decide_without_something_to_go_on() {
         assert!(err.starts_with("ci-verdict: ") || what == "no log at all", "{what}: {err}");
     }
     assert!(ci_verdict_err(&root, &["main", "--base", base, "--log", "rust=lost.log"]).2.contains("lost.log"));
+}
+
+const CHECKS: &str =
+    "nothing = ['docs/**']\n[check.rust]\npaths = ['*.rs']\n[check.deny]\npaths = ['Cargo.lock']\n[check.typos]\nalways = true\n";
+
+/// One commit per entry of `files`, each adding that file (named with `\n` for a newline), after a first with the config.
+fn files_repo(name: &str, files: &[&str]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("ci-verdict.toml"), CHECKS).expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "config"]);
+    for file in files {
+        let path = root.join(file.replace("\\n", "\n"));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, "x\n").expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", file]);
+    }
+    root
+}
+
+#[test]
+fn check_prints_the_answer_for_one_check_and_the_reason_on_stderr() {
+    let root = files_repo("check_answer", &["a.rs"]);
+    let args = |check: &'static str| ["plan", "--base", "HEAD^", "--check", check];
+    assert_eq!(ci_verdict_err(&root, &args("rust")), (Some(0), "rust=true\n".into(), "ci-verdict: rust: a.rs changed\n".into()));
+    assert_eq!(
+        ci_verdict_err(&root, &args("deny")),
+        (Some(0), "deny=false\n".into(), "ci-verdict: deny: no changed file needs it\n".into())
+    );
+    assert_eq!(ci_verdict_err(&root, &args("typos")), (Some(0), "typos=true\n".into(), "ci-verdict: typos: always runs\n".into()));
+}
+
+#[test]
+fn check_with_a_name_the_config_lacks_is_an_error_that_lists_the_names() {
+    let root = files_repo("check_unknown", &["a.rs"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rustt"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.starts_with("ci-verdict: ") && err.contains("rustt"), "{err}");
+    for name in ["deny", "rust", "typos"] {
+        assert!(err.contains(name), "{err}");
+    }
+}
+
+#[test]
+fn check_cannot_be_made_to_print_what_a_path_says() {
+    for file in ["a\\nrun=false", "b\\n::error::x", "c\\r\\x1b[0m"] {
+        let root = files_repo("check_injection", &[file]);
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust"]);
+        assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"), "{file}: {err}");
+        assert!(err.ends_with('\n') && !err[..err.len() - 1].chars().any(char::is_control), "{file}: {err:?}");
+        assert!(err.contains("\\n") || err.contains("\\r"), "{file}: {err:?}");
+    }
+    // The runner's older command form, which counts anywhere in a line.
+    let root = files_repo("check_injection", &["a##[add-mask]true%0A.rs"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"), "{err}");
+    assert!(!err.contains("##[") && err.contains("add-mask"), "{err}");
+}
+
+#[test]
+fn a_submodule_told_to_hide_its_changes_still_counts() {
+    let root = files_repo("check_submodule", &[]);
+    std::fs::write(root.join("ci-verdict.toml"), CHECKS.replace("'*.rs'", "'*.rs', 'vendor'")).expect("write");
+    std::fs::write(root.join(".gitmodules"), "[submodule \"vendor\"]\npath = vendor\nurl = ./vendor\nignore = all\n").expect("write");
+    git(&root, &["add", "ci-verdict.toml", ".gitmodules"]);
+    for (n, id) in ["1", "2"].iter().zip(["1", "2"].map(|d| d.repeat(40))) {
+        std::fs::write(root.join("docs/a"), n).expect("write");
+        git(&root, &["add", "docs/a"]);
+        git(&root, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},vendor")]);
+        git(&root, &["commit", "-qm", n]);
+    }
+    let got = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust"]);
+    assert_eq!(got, (Some(0), "rust=true\n".into(), "ci-verdict: rust: vendor changed\n".into()));
+}
+
+#[test]
+fn check_decides_what_the_json_decides() {
+    let files = ["a.rs", "Cargo.lock", "docs/x.md", "new/thing.bin", "b.rs"];
+    let root = files_repo("check_agrees", &files);
+    for back in 1..=files.len() {
+        let base = format!("HEAD~{back}");
+        let (_, json, _) = ci_verdict_err(&root, &["plan", "--base", &base]);
+        let plan: serde_json::Value = serde_json::from_str(&json).expect("json");
+        for (name, check) in plan["checks"].as_object().expect("checks") {
+            let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", &base, "--check", name]);
+            let run = check["run"].as_bool().expect("run");
+            assert_eq!((code, out.as_str()), (Some(0), format!("{name}={run}\n").as_str()), "{base} {name}");
+            assert_eq!(err, format!("ci-verdict: {name}: {}\n", check["why"].as_str().expect("why")), "{base} {name}");
+        }
+    }
+}
+
+#[test]
+fn all_runs_every_check_without_git() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("all_no_git");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("ci-verdict.toml"), CHECKS).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--all"]);
+    let want = r#"{"checks":{"deny":{"run":true,"why":"--all was given"},"rust":{"run":true,"why":"--all was given"},"typos":{"run":true,"why":"--all was given"}}}"#;
+    assert_eq!((code, out.trim(), err.as_str()), (Some(0), want, ""));
+    for name in ["deny", "rust", "typos"] {
+        let got = ci_verdict_err(&root, &["plan", "--all", "--check", name]);
+        assert_eq!(got, (Some(0), format!("{name}=true\n"), format!("ci-verdict: {name}: --all was given\n")));
+    }
+}
+
+#[test]
+fn plan_needs_exactly_one_of_base_and_all() {
+    let root = files_repo("base_or_all", &["a.rs"]);
+    for args in [vec!["plan"], vec!["plan", "--base", "HEAD^", "--all"], vec!["plan", "--all", "--head", "HEAD"]] {
+        let (code, out, err) = ci_verdict_err(&root, &args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+    }
+}
+
+/// Like `ci_verdict_err`, with `GITHUB_OUTPUT` set to `file`.
+fn ci_verdict_output(root: &Path, args: &[&str], file: &Path) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(args)
+        .current_dir(root)
+        .env("GITHUB_OUTPUT", file)
+        .output()
+        .expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn check_appends_its_line_to_github_output() {
+    let root = files_repo("check_appends", &["a.rs"]);
+    let file = root.join("out");
+    std::fs::write(&file, "earlier=1\n").expect("write");
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &file), (Some(0), "rust=true\n".into()));
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "deny"], &file), (Some(0), "deny=false\n".into()));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\nrust=true\ndeny=false\n");
+    // What an earlier command left without a newline doesn't swallow the answer.
+    std::fs::write(&file, "earlier=1").expect("write");
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &file).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\nrust=true\n");
+    // A file that doesn't exist yet is created; one that can't be written is an error.
+    let new = root.join("new-out");
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &new).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&new).expect("read"), "rust=true\n");
+    let bad = root.join("no-such-dir").join("out");
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &bad), (Some(2), String::new()));
+    // Empty means unset.
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], Path::new("")).0, Some(0));
+}
+
+#[test]
+fn nothing_is_appended_when_nothing_was_decided() {
+    let root = files_repo("check_untouched", &["a.rs"]);
+    let weird = root.join("weird");
+    std::fs::create_dir_all(&weird).expect("mkdir");
+    std::fs::write(weird.join("ci-verdict.toml"), "[check.\"a\\nb=true\"]\nalways = true\n[check.ok]\nalways = true\n").expect("write");
+    let file = root.join("out");
+    std::fs::write(&file, "earlier=1\n").expect("write");
+    for (what, dir, args) in [
+        ("unknown base", &root, vec!["plan", "--base", "no-such-commit", "--check", "rust"]),
+        ("too shallow", &root, vec!["plan", "--base", "HEAD^1^1^1", "--check", "rust"]),
+        ("unknown name", &root, vec!["plan", "--base", "HEAD^", "--check", "rustt"]),
+        ("a name with a newline", &weird, vec!["plan", "--all", "--check", "ok"]),
+        ("a name with a newline, asked for", &weird, vec!["plan", "--all", "--check", "a\nb=true"]),
+    ] {
+        assert_eq!(ci_verdict_output(dir, &args, &file), (Some(2), String::new()), "{what}");
+    }
+    std::fs::write(weird.join("empty.toml"), "[check.\"\"]\nalways = true\n").expect("write");
+    assert_eq!(ci_verdict_output(&weird, &["plan", "--all", "--config", "empty.toml", "--check", ""], &file), (Some(2), String::new()));
+    // Without --check the variable is ignored, and so is a name no output could hold.
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^"], &file).0, Some(0));
+    assert_eq!(ci_verdict_output(&weird, &["plan", "--all"], &file).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\n");
 }

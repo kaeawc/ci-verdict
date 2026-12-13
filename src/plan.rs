@@ -58,6 +58,15 @@ impl Config {
         Ok(Self { full: globs(&file.full)?, nothing: globs(&file.nothing)?, checks })
     }
 
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.checks.keys().map(String::as_str)
+    }
+
+    /// Every check runs, without looking at any path.
+    pub(crate) fn all(&self) -> Plan {
+        Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: "--all was given".into() })).collect() }
+    }
+
     pub(crate) fn plan(&self, changed: &[String]) -> Plan {
         // What forces everything: a path that asks for it, or one no entry knows.
         let known = |p: &str| self.nothing.is_match(p) || self.checks.values().any(|(_, paths)| paths.is_match(p));
@@ -124,6 +133,13 @@ mod tests {
             (all.map(str::to_owned).to_vec(), "nothing in the config covers new/thing.bin, so everything runs".into())
         );
         assert_eq!(plan(&[]).0, all);
+    }
+
+    #[test]
+    fn all_runs_every_check_and_says_why() {
+        let plan = Config::parse(CONFIG).unwrap().all();
+        assert_eq!(plan.checks.keys().collect::<Vec<_>>(), ["deny", "rust", "typos"]);
+        assert!(plan.checks.values().all(|c| c.run && c.why == "--all was given"));
     }
 
     #[test]
