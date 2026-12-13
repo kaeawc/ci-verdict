@@ -18,7 +18,7 @@ on:
         options: [all, rust, policy]
         default: all
       ref:
-        description: Branch, tag or full commit SHA
+        description: Full commit SHA
         type: string
       test:
         description: "rust job only: run just the tests matching this nextest filter"
@@ -41,19 +41,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
+      - uses: kaeawc/ci-setup@b4eaa891241a77940739a1e4585c0252018c8d7a # v0.1.0
+        id: setup
+        continue-on-error: true
         with:
-          persist-credentials: false
-          ref: ${{ inputs.ref }}
-      # The pinned toolchain only: the runner's own is called `stable-...`.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.rustup/toolchains/[0-9]*
-          key: rust-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
+          sha: ${{ inputs.ref }}
+      # Without its caches the job is only slower. Without the right code it stops here.
+      - if: steps.setup.outcome == 'failure'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHA"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install
+        env:
+          SHA: ${{ inputs.ref || github.sha }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest@0.9.152
@@ -65,6 +66,21 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      # Only the dependencies. Every run compiles this crate, and a test could pass on files that an older run left.
+      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+        run: |
+          cargo clean --locked --profile ci -p ci-verdict
+          rm -rf target/tmp
+      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
   policy:
@@ -125,10 +141,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      # How the merges passed on their pull requests.
-      checks: read
-      pull-requests: read
-      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
