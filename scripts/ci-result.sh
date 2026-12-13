@@ -46,7 +46,7 @@ if [[ "$EVENT" == push ]]; then
         echo "Main turned red in this range. Bisect one job at one commit:"
         echo
         echo '```bash'
-        for job in $failed; do echo "gh workflow run $WORKFLOW -f job=$job -f ref=<sha>"; done
+        for job in $failed; do echo "gh workflow run $WORKFLOW -f job=$job -f ref=<full sha>"; done
         echo '```'
       fi
     } >>"$summary"
