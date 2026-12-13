@@ -5,6 +5,8 @@ Decides which CI checks a change needs, and whether they all passed.
 ## Map
 
 - `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.
+- `src/lib.rs`: the library, for programs that link it. Its input can come from strangers, so each cost has a limit in
+  `src/plan.rs`, and `tests/library.rs` runs the worst that is let through.
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.

@@ -134,7 +134,8 @@ impl Config {
     }
 
     /// [`Config::new`], and `find` says for each check that names crates which folders and files it needs, from the top of
-    /// the repository. It is given the name of the check and the crates.
+    /// the repository. It is given the name of the check and the crates. An empty path is all of the repository, and no path at
+    /// all is an error.
     pub fn with_crates<E: From<Error>>(
         settings: Settings,
         mut find: impl FnMut(&str, &[String]) -> Result<Vec<PathBuf>, E>,
@@ -146,6 +147,9 @@ impl Config {
                 return Err(Error(format!("check `{name}`: set either `paths`, `crates` or both, or `always = true`")).into());
             }
             let folders = if c.crates.is_empty() { Vec::new() } else { find(&name, &c.crates)? };
+            if folders.is_empty() != c.crates.is_empty() {
+                return Err(Error(format!("check `{name}`: no folders for its crates, so it would never run")).into());
+            }
             checks.insert(name, Rule { always: c.always, paths: globs(&c.paths)?, folders: Folders(folders.into_iter().collect()) });
         }
         Ok(Self { full: globs(&settings.full)?, nothing: globs(&settings.nothing)?, strict: settings.strict, checks, most })

@@ -94,8 +94,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
             let settings = Settings::parse(&text).with_context(|| format!("{}", path.display()))?;
             let mut crates = Crates { config: &path, head: head.as_deref(), read: None };
-            // Without a change to judge, no crate needs to be found.
-            let find = |check: &str, named: &[String]| if all { Ok(Vec::new()) } else { crates.find(check, named) };
+            // Without a change to judge, no crate needs to be found, and they are anywhere.
+            let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
             let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
@@ -214,7 +214,11 @@ impl Crates<'_> {
             let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
             let (asked, here) = (tree(head)?, tree("HEAD")?);
             ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
-            ensure!(asked.stdout == here.stdout, "`crates` reads the manifests of the checkout, and that isn't --head {}", escaped(head));
+            ensure!(
+                asked.stdout == here.stdout,
+                "`crates` reads the manifests of the checkout, and that isn't --head {}. Leave --head out to judge the checkout",
+                escaped(head)
+            );
         }
         let folder = std::path::absolute(config)?.parent().context("a config without a folder")?.canonicalize()?;
         // A config from a pipe has no workspace beside it.

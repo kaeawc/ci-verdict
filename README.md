@@ -151,6 +151,17 @@ If a log shows no failed test, or something may have failed that isn't listed (a
 report says so and adds a command for the whole job. If no test is listed, it shows what each
 step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
 
+## As a library
+
+The same decisions without git, files or a process to start:
+
+```bash
+cargo add ci-verdict --no-default-features
+```
+
+`Config::new` takes the settings as data and `Config::parse` as TOML, `Config::plan` says what to run and why, and `judge` is
+`result`. Paths and configs can come from strangers: [the documentation](https://docs.rs/ci-verdict) says which limits hold.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -161,6 +172,8 @@ step that reported an error said: its first errors, or its last lines. A log fro
 
 ## Limits
 
+- For more than 1 MB of changed paths everything runs, and for less with a large config: 100 kB for 5 kB of patterns and
+  names. A config can have 1000 of them, and 64 kB.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
 

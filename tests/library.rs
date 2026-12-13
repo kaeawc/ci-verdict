@@ -42,6 +42,10 @@ fn a_check_with_crates_needs_their_folders() {
     .expect("new");
     let runs = |path: &str| config.plan(&[path.into()]).checks["app"].run;
     assert!(runs("crates/app/src/lib.rs") && runs("Cargo.lock") && runs("crates") && !runs("crates/app2/a") && !runs("b"));
+    let none = Config::with_crates(named(), |_, _| Ok::<_, ci_verdict::Error>(Vec::new()));
+    assert!(none.expect_err("refused").to_string().contains("would never run"));
+    let anywhere = Config::with_crates(named(), |_, _| Ok::<_, ci_verdict::Error>(vec!["".into()])).expect("new");
+    assert!(anywhere.plan(&["x".into()]).checks["app"].run);
 }
 
 #[test]
