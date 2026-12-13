@@ -72,6 +72,15 @@ git diff --name-only --no-renames HEAD | ci-verdict plan --paths -
 `--paths` takes a file or `-`. With `-z` in the git command, names with odd characters work too. New files aren't in that
 diff: add `git ls-files --others --exclude-standard`. An empty list runs everything.
 
+To see what each file needs on its own, add `--each`. It prints a line for each path, with the plan as if only that file
+had changed:
+
+```console
+$ git ls-files -z | ci-verdict plan --paths - --each
+{"path":"README.md","checks":{"rust":{"run":false,"why":"no changed file needs it"}}}
+{"path":"src/main.rs","checks":{"rust":{"run":true,"why":"src/main.rs changed"}}}
+```
+
 Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
 check name that isn't letters, digits, `_` and `-` is exit 2, never `false`.
 

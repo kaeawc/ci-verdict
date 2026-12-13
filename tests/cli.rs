@@ -181,6 +181,28 @@ fn a_list_of_paths_is_judged_like_a_diff() {
 }
 
 #[test]
+fn each_path_gets_the_plan_it_would_get_alone() {
+    let root = repo("each");
+    let paths = ["a.rs", "docs/a.rs", "Cargo.lock", "new \"x\"", "ci-verdict.toml", "a.rs"];
+    let (code, out, err) = plan_paths(&root, &paths.join("\n"), &["--each"], None);
+    assert_eq!((code, err.as_str(), out.lines().count()), (Some(0), "", paths.len()), "{out}");
+    for (path, line) in paths.iter().zip(out.lines()) {
+        let (_, alone, _) = plan_paths(&root, path, &[], None);
+        let path = path.replace('"', "\\\"");
+        assert_eq!(line, format!("{{\"path\":\"{path}\",{}", alone.trim_start_matches('{').trim_end()));
+    }
+    assert!(out.lines().nth(1).is_some_and(|l| !l.contains("true")) && out.lines().nth(4).is_some_and(|l| !l.contains("false")), "{out}");
+    // Nothing to answer isn't an answer.
+    assert_eq!(plan_paths(&root, "", &["--each"], None).0, Some(2));
+    assert_eq!(plan_paths(&root, "a.rs", &["--each", "--check", "rust"], None).0, Some(2));
+    assert_eq!(ci_verdict(&root, &["plan", "--all", "--each"]), (Some(2), String::new()));
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD", "--each"]), (Some(2), String::new()));
+    // The same for a diff.
+    let both = plan_paths(&root, "a.rs\ndocs/a.rs\n", &["--each"], None).1;
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD^", "--each"]), (Some(0), both));
+}
+
+#[test]
 fn several_checks_are_all_answered_or_none() {
     let root = repo("several");
     let file = root.join("output");
