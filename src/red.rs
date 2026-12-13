@@ -138,9 +138,11 @@ fn summary(text: &str) -> Option<Summary> {
     Some(Summary { ran: ran.parse().ok()?, planned: planned.parse().ok()?, failed })
 }
 
-/// The nextest runs in a log. Each must list as many failed tests as its Summary counts.
-fn runs(text: &str) -> Result<Vec<Run>, String> {
+/// The nextest runs in a log, and whether `cargo test` failed outside them (doctests, most often).
+/// Each run must list as many failed tests as its Summary counts.
+fn runs(text: &str) -> Result<(Vec<Run>, bool), String> {
     let mut runs: Vec<Run> = Vec::new();
+    let mut cargo_test_failed = false;
     for line in text.lines().map(body) {
         if line.starts_with(" Nextest run ID ") {
             runs.push(Run::default());
@@ -156,6 +158,9 @@ fn runs(text: &str) -> Result<Vec<Run>, String> {
                 Some(_) => {}
                 None => runs.push(Run::default()),
             }
+        } else if line.starts_with("test result: FAILED") && runs.last().is_none_or(|run| run.summary.is_some()) {
+            // Before the Summary it would be a nextest test's own output, under `--no-capture`.
+            cargo_test_failed = true;
         }
     }
     for run in &runs {
@@ -165,7 +170,7 @@ fn runs(text: &str) -> Result<Vec<Run>, String> {
             return Err(format!("a Summary line counts {} failed tests but {} are listed after it", s.failed, run.failed.len()));
         }
     }
-    Ok(runs)
+    Ok((runs, cargo_test_failed))
 }
 
 /// Quoted so that a shell reads it back as one word.
@@ -190,12 +195,10 @@ fn short(sha: &str) -> &str {
 /// the whole job if something else may have failed. A run that stopped early can hide a failure:
 /// nextest doesn't list a test that was waiting for its retry.
 fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String> {
-    let runs = runs(text)?;
+    let (runs, cargo_test_failed) = runs(text)?;
     let mut notes = Vec::new();
-    // Doctests, most often. nextest indents what a test prints, so this isn't from one of its tests.
-    let cargo_test_failed = text.lines().any(|line| body(line).starts_with("test result: FAILED"));
     if cargo_test_failed {
-        notes.push("`cargo test` failed in this log. Its tests aren't listed here.".to_owned());
+        notes.push("`cargo test` seems to have failed in this log, perhaps a doctest. Its tests aren't listed here.".to_owned());
     } else if runs.is_empty() {
         notes.push("No test result was found in this log: the job failed before or outside the tests.".to_owned());
     }
@@ -502,12 +505,22 @@ mod tests {
         let doctest = AND_DOCTEST.split_once("   Doc-tests fx").expect("doctests").1;
         for (text, commands) in [(AND_DOCTEST, 2), (&(synthetic(0, &[]) + doctest), 1), (doctest, 1)] {
             let out = report_of(text).expect("report");
-            assert!(out.contains("`cargo test` failed"), "{out}");
+            assert!(out.contains("`cargo test` seems to have failed"), "{out}");
             assert!(!out.contains("The tests passed") && !out.contains("No test result"), "{out}");
             assert_eq!(out.matches("gh workflow run").count(), commands, "{out}");
         }
         // nextest indents what a test prints, and that says `test result: FAILED` too.
-        assert!(!report_of(&AND_DOCTEST.replace(doctest, "")).expect("report").contains("`cargo test` failed"));
+        assert!(!report_of(&AND_DOCTEST.replace(doctest, "")).expect("report").contains("`cargo test` seems to have failed"));
+    }
+
+    /// `--no-capture` shows what a test prints as it is, while the run goes.
+    #[test]
+    fn a_test_result_inside_a_nextest_run_is_not_cargo_tests() {
+        let printed = "\ntest result: FAILED. 0 passed; 1 failed\n     Summary [";
+        let flaky = synthetic(0, &[]).replace("\n     Summary [", printed);
+        assert!(job_only(&flaky).contains("The tests passed"));
+        let failed = synthetic(1, &[FAIL_X]).replace("\n     Summary [", printed);
+        assert_eq!(report_of(&failed).expect("report").matches("gh workflow run").count(), 1);
     }
 
     #[test]
