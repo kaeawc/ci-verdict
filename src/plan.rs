@@ -63,8 +63,8 @@ impl Config {
     }
 
     /// Every check runs, without looking at any path.
-    pub(crate) fn all(&self) -> Plan {
-        Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: "--all was given".into() })).collect() }
+    pub(crate) fn all(&self, why: &str) -> Plan {
+        Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
     }
 
     pub(crate) fn plan(&self, changed: &[String]) -> Plan {
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn all_runs_every_check_and_says_why() {
-        let plan = Config::parse(CONFIG).unwrap().all();
+        let plan = Config::parse(CONFIG).unwrap().all("--all was given");
         assert_eq!(plan.checks.keys().collect::<Vec<_>>(), ["deny", "rust", "typos"]);
         assert!(plan.checks.values().all(|c| c.run && c.why == "--all was given"));
     }

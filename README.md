@@ -37,7 +37,8 @@ always = true
 ```
 
 `plan` prints one line of JSON with a reason for each check. **In doubt, everything runs:** a changed file that
-nothing in the config covers turns on every check. In a glob, `*` stops at `/` and `**` doesn't.
+nothing in the config covers turns on every check, and so does a change to the config itself. In a glob, `*` stops at
+`/` and `**` doesn't.
 
 A job can decide for itself in its first step. `--check` prints `rust=true` or `rust=false`, appends the same line to
 the file `$GITHUB_OUTPUT` names, and gives the reason on stderr. A pull request checkout is the merge commit, so the
