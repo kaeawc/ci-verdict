@@ -24,3 +24,6 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # Its release tags don't run their own release yet: kaeawc/ci-setup#5.
+      - dependency-name: kaeawc/ci-setup
