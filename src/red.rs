@@ -1,7 +1,7 @@
 //! What to rerun to find the merge that broke main: from the failed jobs' logs and the merges
 //! since the last green commit. Pure: no git, no files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use anyhow::ensure;
@@ -10,7 +10,7 @@ use anyhow::ensure;
 pub(crate) struct Commit {
     pub(crate) sha: String,
     pub(crate) subject: String,
-    /// How it passed on its pull request.
+    /// Whether it added a failed test, and how it passed on its pull request.
     pub(crate) notes: Vec<String>,
 }
 
@@ -261,7 +261,7 @@ fn filter(f: &Failure) -> String {
     format!("binary_id(={}) & test(={})", escape(&f.binary), escape(&f.name))
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..7.min(sha.len())]
 }
 
@@ -295,6 +295,93 @@ fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String>
         commands.push(job.to_owned());
     }
     Ok((notes, commands))
+}
+
+/// The functions behind the failed tests in a log, without their modules. Empty for a log `report` refuses.
+pub(crate) fn failed_functions(text: &str) -> Vec<String> {
+    let runs = runs(text).map_or_default(|(runs, _)| runs);
+    let mut names: Vec<String> = runs
+        .iter()
+        .flat_map(|run| &run.failed)
+        .filter_map(|test| test.name.rsplit("::").next())
+        .filter(|name| !name.is_empty() && name.chars().all(in_name))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn in_name(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric()
+}
+
+/// The name of the function that a line of Rust defines.
+fn defined(line: &str) -> Option<&str> {
+    let (before, after) = line.split_once("fn ")?;
+    let mut last = "";
+    let mut qualifies = |word| {
+        // `extern "C"`. Any other quote starts a string.
+        let abi = std::mem::replace(&mut last, word) == "extern" && word.starts_with('"');
+        abi || matches!(word, "pub" | "async" | "const" | "unsafe" | "extern") || word.starts_with("pub(") || word.starts_with("#[")
+    };
+    if !(before.is_empty() || before.ends_with(char::is_whitespace)) || !before.split_whitespace().all(&mut qualifies) {
+        return None;
+    }
+    let after = after.trim_start();
+    let (name, rest) = after.split_at(after.find(|c| !in_name(c))?);
+    (!name.is_empty() && rest.trim_start().starts_with(['(', '<'])).then_some(name)
+}
+
+/// The commits that changed how often a function is defined, and by how much, newest first.
+pub(crate) type Changes = HashMap<String, Vec<(String, i32)>>;
+
+/// The changes to the functions in `names`, from `git log -p --format='commit %H'`. A function that only moved has none.
+pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
+    let mut changes = Changes::new();
+    let mut sha = "";
+    for line in log.lines() {
+        // Every line of a patch starts with a space, a sign or a word of git's own, so none can look like this.
+        if let Some(next) = line.strip_prefix("commit ") {
+            sha = next;
+            continue;
+        }
+        let (sign, text) = match line.split_at_checked(1) {
+            Some(("+", text)) => (1, text),
+            Some(("-", text)) => (-1, text),
+            _ => continue,
+        };
+        let Some(name) = defined(text).filter(|name| names.contains(*name)) else { continue };
+        let of_name = changes.entry(name.to_owned()).or_default();
+        match of_name.last_mut() {
+            Some((last, n)) if last == sha => *n += sign,
+            _ => of_name.push((sha.to_owned(), sign)),
+        }
+    }
+    for of_name in changes.values_mut() {
+        of_name.retain(|(_, n)| *n != 0);
+    }
+    changes
+}
+
+/// Which of `names` the commit `sha` added.
+pub(crate) fn added<'a>(changes: &Changes, names: &'a [String], sha: &str) -> Vec<&'a str> {
+    let adds = |name: &&String| changes.get(*name).is_some_and(|c| c.iter().any(|(by, n)| by == sha && *n > 0));
+    names.iter().filter(adds).map(String::as_str).collect()
+}
+
+/// The same, without a function that changed more than once: there may be several of that name.
+pub(crate) fn added_only<'a>(changes: &Changes, names: &'a [String], sha: &str) -> Vec<&'a str> {
+    added(changes, names, sha).into_iter().filter(|name| changes.get(*name).is_some_and(|c| c.len() == 1)).collect()
+}
+
+/// `fn a`, `fn b` and how many more.
+pub(crate) fn functions(names: &[&str]) -> String {
+    let mut list: Vec<String> = names.iter().take(3).map(|name| format!("`fn {name}`")).collect();
+    if names.len() > list.len() {
+        list.push(format!("{} more", names.len() - list.len()));
+    }
+    list.join(", ")
 }
 
 /// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
@@ -758,6 +845,52 @@ mod tests {
             }
             assert!(!out.contains("only merge"), "{n}: {out}");
         }
+    }
+
+    #[test]
+    fn a_patch_tells_which_commit_added_a_function() {
+        let mut names = ["back", "gone", "moved", "new", "twice"].map(str::to_owned).to_vec();
+        // Newest first, as git lists them.
+        let patch = "commit c3\n\n--- a/x\n+++ b/fn new() {\n+fn new() {}\n+fn back() {}\n+fn twice() {}\n\
+                     commit c2\n\n@@ -1 +1 @@ fn new() {\n-fn moved() {\n+    async fn moved() {\n-fn gone() {}\n-fn back() {}\n\
+                     +commit c9\n+\0c9\n\
+                     commit c1\n\n+fn newer() {}\n+fn  twice<T>()\n";
+        let changes = changes(patch, &names.iter().cloned().collect());
+        let by = |sha: &str| added(&changes, &names, sha).join(" ");
+        assert_eq!([by("c3"), by("c2"), by("c1"), by("c9")], ["back new twice", "", "twice", ""]);
+        assert_eq!(added_only(&changes, &names, "c3"), ["new"], "the others changed before");
+        names.clear();
+        assert_eq!(added(&changes, &names, "c3"), [""; 0]);
+    }
+
+    #[test]
+    fn only_code_defines_a_function() {
+        for line in ["fn x() {", "    fn x<T>(", "pub(crate) async fn x ()", "#[test] fn x() {}", "pub unsafe extern \"C\" fn x()"] {
+            assert_eq!(defined(line), Some("x"), "{line}");
+        }
+        for line in [
+            "// fn x() was removed",
+            "/// fn x()",
+            "let s = \"fn x()\";",
+            "\"pub fn x()\",",
+            "\"#[test] fn x() {}\",",
+            "\" fn x()",
+            "my_fn x()",
+            "see fn x()",
+            "fn x",
+            "fn x was",
+            "fn (u8)",
+            "`fn x()`",
+        ] {
+            assert_eq!(defined(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_failed_test_is_a_function() {
+        let functions = |name: &str| failed_functions(&synthetic(1, &[&format!("        FAIL [   0.004s] (3/3) fx::cli {name}")]));
+        assert_eq!(functions("a::b::works"), ["works"]);
+        assert_eq!(functions("a::case 1"), [] as [&str; 0], "a custom harness can use any name");
     }
 
     #[test]

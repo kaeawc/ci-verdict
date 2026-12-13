@@ -80,6 +80,9 @@ commit: if it fails there too, something outside the repository changed, or a me
 nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
+A merge that adds a function with the name of a failed test says so. It may not be the one to blame: the code the test
+checks may have changed in another merge.
+
 A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
 
 ```bash
@@ -87,7 +90,8 @@ gh pr list --state merged --limit 100 --json number,mergeCommit,statusCheckRollu
 ci-verdict main --base <last green sha> --log rust=rust.log --prs prs.json
 ```
 
-Each merge then says what the failed job did on its pull request, and names the other merges that run can't have had. There
+Each merge then says what the failed job did on its pull request, and names the other merges that run can't have had, and
+the one that added a function with the name of the failed test if that came later. There
 can be more, because a rerun keeps the main of the first run. JOB must be the name of a check. A job that passed by skipping
 its steps counts as passed, and a stacked pull request may have been tested with the commits of one that is named.
 
