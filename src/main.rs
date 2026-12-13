@@ -100,8 +100,11 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     };
                     let line = format!("{name}={}\n", c.run);
                     if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
+                        // What an earlier command left without a newline would swallow the answer.
+                        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
+                        let text = if open_line { format!("\n{line}") } else { line.clone() };
                         let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
-                        out.and_then(|mut f| f.write_all(line.as_bytes()))
+                        out.and_then(|mut f| f.write_all(text.as_bytes()))
                             .with_context(|| format!("append to {}", Path::new(&file).display()))?;
                     }
                     print!("{line}");
@@ -131,9 +134,11 @@ fn output_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Text with its control characters written out, so a path can't start a new line of output.
+/// Text that can't give the GitHub runner a command: control characters are written out, so a path can't start a new
+/// line (`::cmd::`), and so is the older `##[cmd]`, which counts anywhere in a line.
 fn escaped(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+    let text: String = text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect();
+    text.replace("##[", "##\\[")
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
@@ -141,10 +146,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| format!("{}", path.display()))
 }
 
-/// Paths that differ between the two commits. A rename counts as both its paths.
+/// Paths that differ between the two commits. A rename counts as both its paths, and a submodule counts even if
+/// `.gitmodules` says to ignore it.
 fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
     let out = Command::new("git")
-        .args(["diff", "--name-only", "--no-renames", "-z", "--end-of-options", base, head, "--"])
+        .args(["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", "--end-of-options", base, head, "--"])
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());

@@ -218,6 +218,27 @@ fn check_cannot_be_made_to_print_what_a_path_says() {
         assert!(err.ends_with('\n') && !err[..err.len() - 1].chars().any(char::is_control), "{file}: {err:?}");
         assert!(err.contains("\\n") || err.contains("\\r"), "{file}: {err:?}");
     }
+    // The runner's older command form, which counts anywhere in a line.
+    let root = files_repo("check_injection", &["a##[add-mask]true%0A.rs"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"), "{err}");
+    assert!(!err.contains("##[") && err.contains("add-mask"), "{err}");
+}
+
+#[test]
+fn a_submodule_told_to_hide_its_changes_still_counts() {
+    let root = files_repo("check_submodule", &[]);
+    std::fs::write(root.join("ci-verdict.toml"), CHECKS.replace("'*.rs'", "'*.rs', 'vendor'")).expect("write");
+    std::fs::write(root.join(".gitmodules"), "[submodule \"vendor\"]\npath = vendor\nurl = ./vendor\nignore = all\n").expect("write");
+    git(&root, &["add", "ci-verdict.toml", ".gitmodules"]);
+    for (n, id) in ["1", "2"].iter().zip(["1", "2"].map(|d| d.repeat(40))) {
+        std::fs::write(root.join("docs/a"), n).expect("write");
+        git(&root, &["add", "docs/a"]);
+        git(&root, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},vendor")]);
+        git(&root, &["commit", "-qm", n]);
+    }
+    let got = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "rust"]);
+    assert_eq!(got, (Some(0), "rust=true\n".into(), "ci-verdict: rust: vendor changed\n".into()));
 }
 
 #[test]
@@ -280,6 +301,10 @@ fn check_appends_its_line_to_github_output() {
     assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &file), (Some(0), "rust=true\n".into()));
     assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "deny"], &file), (Some(0), "deny=false\n".into()));
     assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\nrust=true\ndeny=false\n");
+    // What an earlier command left without a newline doesn't swallow the answer.
+    std::fs::write(&file, "earlier=1").expect("write");
+    assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &file).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\nrust=true\n");
     // A file that doesn't exist yet is created; one that can't be written is an error.
     let new = root.join("new-out");
     assert_eq!(ci_verdict_output(&root, &["plan", "--base", "HEAD^", "--check", "rust"], &new).0, Some(0));
