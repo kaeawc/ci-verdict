@@ -38,8 +38,8 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Main is red
 
-`ci-verdict main` (README) lists the merges since the last green commit and prints the command that reruns each failed
-test at the middle one. Repeat until one merge is left, then fix forward. By hand:
+`ci-verdict main` (README) lists the merges since the last green commit, and prints the command that reruns the failed job
+on that commit and the one that reruns each failed test at the middle merge. Repeat until one merge is left, then fix forward. By hand:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'

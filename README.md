@@ -75,8 +75,9 @@ gh run view --job <job id> --log-failed > rust.log
 ci-verdict main --base <last green sha> --log rust=rust.log
 ```
 
-It prints the merges since that commit and, for each failed nextest test, the `gh workflow run` command that reruns it
-alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
+It prints the merges since that commit, and first the `gh workflow run` command that reruns the failed job on that
+commit: if it fails there too, something outside the repository changed and no merge is to blame. Then, for each failed
+nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
 `--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
 
 If a log shows no failed test, or something may have failed that isn't listed (a run that stopped early, a doctest), the
