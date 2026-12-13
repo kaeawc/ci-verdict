@@ -4,7 +4,7 @@ name: CI
 # replaces any older waiting one, so one run covers every merge since the last. A PR cancels its
 # own superseded runs. release.yml calls this workflow too, in a group of its own. To find which
 # commit broke one test, run it alone at a commit:
-#   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
+#   gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 on:
   push:
     branches: [main]
@@ -18,7 +18,7 @@ on:
         options: [all, rust, policy]
         default: all
       ref:
-        description: Branch, tag or full commit SHA
+        description: Full commit SHA
         type: string
       test:
         description: "rust job only: run just the tests matching this nextest filter"
@@ -41,19 +41,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
+      - uses: kaeawc/ci-setup@b4eaa891241a77940739a1e4585c0252018c8d7a # v0.1.0
+        id: setup
+        continue-on-error: true
         with:
-          persist-credentials: false
-          ref: ${{ inputs.ref }}
-      # The pinned toolchain only: the runner's own is called `stable-...`.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.rustup/toolchains/[0-9]*
-          key: rust-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
+          sha: ${{ inputs.ref }}
+      # Without its caches the job is only slower. Without the right code it stops here.
+      - if: steps.setup.outcome == 'failure'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHA"
+          changed=$(git status --porcelain) # on its own line, so that its own failure counts
+          test -z "$changed"
+          rustup toolchain install
+        env:
+          SHA: ${{ inputs.ref || github.sha }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-nextest@0.9.152
@@ -65,6 +67,21 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+      - if: github.event_name == 'push' && steps.setup.outputs.toolchain == 'miss'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.toolchain-path }}
+          key: ${{ steps.setup.outputs.toolchain-key }}
+      # Only the dependencies. Every run compiles this crate, and a test could pass on files that an older run left.
+      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+        run: |
+          cargo clean --locked --profile ci -p ci-verdict
+          rm -rf target/tmp
+      - if: github.event_name == 'push' && contains(fromJSON('["miss", "partial"]'), steps.setup.outputs.deps)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.deps-path }}
+          key: ${{ steps.setup.outputs.deps-key }}
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
   policy:
@@ -83,7 +100,7 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - name: Install actionlint, lock-rules and repo-rules
+      - name: Install actionlint, lock-rules, release-plan and repo-rules
         run: |
           while read -r tool sha256 release; do
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/$tool.tar.gz" "https://github.com/$release"
@@ -91,14 +108,24 @@ jobs:
             tar -xzf "$RUNNER_TEMP/$tool.tar.gz" -C "$RUNNER_TEMP" "$tool"
           done <<'EOF'
           actionlint 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          lock-rules b7e01d70b917f8b283366576d8bd2366f6c9b856bf1ce96d7c641b825c27a422 kaeawc/lock-rules/releases/download/v0.2.0/lock-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
-          repo-rules cf469fffc72684b8aa6a3ca72d3f70dc8d41b7185728eca209ae59da483d9716 kaeawc/repo-rules/releases/download/v0.1.0/repo-rules-x86_64-unknown-linux-musl-v0.1.0.tar.gz
+          lock-rules 534a267857e7d80ef3de706963a347f549a1038be71b51edd8b3fc7d7dc7f02a kaeawc/lock-rules/releases/download/v0.3.0/lock-rules-x86_64-unknown-linux-musl-v0.3.0.tar.gz
+          release-plan e5c5fdfbb6bbc0c29db1d1f8d2ce792232e79368658cb7f873e6c674a7406aea kaeawc/release-plan/releases/download/v0.2.0/release-plan-x86_64-unknown-linux-musl-v0.2.0.tar.gz
+          repo-rules 42f52f10ef5cea33f67f2e6228ae37bce487c1eb624527e78d6c0d6701677475 kaeawc/repo-rules/releases/download/v0.2.0/repo-rules-x86_64-unknown-linux-musl-v0.2.0.tar.gz
           EOF
       - run: cargo deny --locked check
       - run: '"$RUNNER_TEMP/repo-rules" check'
       # cargo-deny judges duplicates and sources. This shows the change, and fails on a changed checksum.
       - if: github.event_name == 'pull_request'
         run: '"$RUNNER_TEMP/lock-rules" --base HEAD^1 --warn duplicate --warn source'
+      # Merging a version change publishes it, so say so before the merge. That takes the tags.
+      - if: github.event_name == 'pull_request'
+        run: |
+          git diff --quiet HEAD^1 HEAD -- Cargo.toml || git fetch --quiet --unshallow --tags origin
+          plan=$("$RUNNER_TEMP/release-plan" pr --branch "$HEAD_REF" --base HEAD^1)
+          echo "$plan"
+          if grep -qx 'mode=dry-run' <<<"$plan"; then echo "::notice title=This releases::$(sed -n 's/^why=//p' <<<"$plan")"; fi
+        env:
+          HEAD_REF: ${{ github.head_ref }}
       - run: cargo shear
       - run: '"$RUNNER_TEMP/actionlint"'
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
@@ -115,10 +142,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      # How the merges passed on their pull requests.
-      checks: read
-      pull-requests: read
-      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

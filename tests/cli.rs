@@ -137,6 +137,200 @@ fn a_strict_config_cannot_drop_the_rule_of_an_unchanged_file() {
     assert!(code == Some(2) && err.ends_with("\n- docs/a.rs\n"), "{err}");
 }
 
+/// `plan --paths -` with this on stdin.
+fn plan_paths(root: &Path, stdin: &str, args: &[&str], output: Option<&Path>) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(["plan", "--paths", "-"]).args(args).current_dir(root).env_remove("GITHUB_OUTPUT");
+    if let Some(file) = output {
+        command.env("GITHUB_OUTPUT", file);
+    }
+    let pipe = std::process::Stdio::piped;
+    let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+    // It may refuse its arguments without reading this.
+    let _ = std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes());
+    let out = child.wait_with_output().expect("wait");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_list_of_paths_is_judged_like_a_diff() {
+    let root = repo("paths");
+    for folder in ["nested", "docs/nested", "docs/new"] {
+        std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+    }
+    git(&root.join("docs/nested"), &["init", "-q"]);
+    // How a linked worktree has it.
+    std::fs::write(root.join("nested/.git"), "gitdir: elsewhere\n").expect("write");
+    for (stdin, rust, deny) in [
+        ("docs/a.rs\n", false, false),
+        ("docs/a.rs\na.rs\n", true, false),
+        ("docs/a.rs\r\na.rs", true, false),
+        ("docs/é.rs\0a.rs\0", true, false),
+        ("docs/\"a\\.rs\0\"a\".rs\0", true, false),
+        // A repository inside this one, as `git ls-files --others` names it.
+        ("docs/nested/\n", false, false),
+        ("docs/a.rs\nnested/\n", true, true),
+        ("docs/a.rs\0", false, false),
+        // In doubt, everything.
+        ("", true, true),
+        ("\n\n", true, true),
+        ("docs/a.rs\nnew\n", true, true),
+        ("docs/a.rs\nci-verdict.toml\n", true, true),
+    ] {
+        let (code, out, err) = plan_paths(&root, stdin, &["--check", "rust", "--check", "deny"], None);
+        assert_eq!((code, out), (Some(0), format!("rust={rust}\ndeny={deny}\n")), "{stdin:?} {err}");
+        assert!(err.lines().count() == 2 && err.starts_with("ci-verdict: rust: ") && err.contains("\nci-verdict: deny: "), "{err}");
+    }
+    // A list that may not say what git calls the files could hide one of them.
+    for odd in [
+        // Made by two commands, only one with `-z`.
+        "docs/a\0docs/b\na.rs\n",
+        "docs/b\na.rs\ndocs/a\0",
+        // Cut off.
+        "docs/a.rs\0docs/b",
+        "docs/a\ra.rs\r",
+        "\"docs/\\303\\251.rs\"\n",
+        "./ci-verdict.toml\n",
+        "docs/../ci-verdict.toml\n",
+        "/ci-verdict.toml\n",
+        "docs//a.rs\0",
+        // A folder, as `git status` names a new one. What is in it?
+        "docs/new/\n",
+        "docs/new/\0",
+        "docs/gone/\n",
+        "/\n",
+        "docs\\a.rs\n",
+        "\u{feff}docs/a.rs\n",
+    ] {
+        let (code, out, err) = plan_paths(&root, odd, &[], None);
+        assert!(code == Some(2) && out.is_empty() && err.starts_with("ci-verdict: --paths: "), "{odd:?} {out}{err}");
+    }
+    std::fs::write(root.join("docs/list"), b"docs/\xff.rs\n").expect("write");
+    assert_eq!(ci_verdict(&root, &["plan", "--paths", "docs/list"]), (Some(2), String::new()));
+    #[cfg(unix)]
+    {
+        // Stdin that can't be read isn't an empty list.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(["plan", "--paths", "-"]).current_dir(&root).stdin(std::fs::File::open(&root).expect("open"));
+        assert_eq!(command.output().expect("run ci-verdict").status.code(), Some(2));
+    }
+    // From a file, with the config's change seen from a subdirectory too.
+    std::fs::write(root.join("docs/list"), "ci-verdict.toml\n").expect("write");
+    let (code, out) = ci_verdict(&root.join("docs"), &["plan", "--paths", "list", "--config", "../ci-verdict.toml"]);
+    assert!(code == Some(0) && out.matches("\"run\":true").count() == 2, "{out}");
+    for bad in [&["--paths", "no-such-file"][..], &["--paths", "docs/list", "--base", "HEAD^"], &["--paths", "docs/list", "--all"], &[]] {
+        assert_eq!(ci_verdict(&root, &[&["plan"], bad].concat()), (Some(2), String::new()), "{bad:?}");
+    }
+}
+
+#[test]
+fn each_path_gets_the_plan_it_would_get_alone() {
+    let root = repo("each");
+    let paths = ["a.rs", "docs/a.rs", "Cargo.lock", "new \"x\"", "ci-verdict.toml", "a.rs"];
+    let (code, out, err) = plan_paths(&root, &(paths.join("\0") + "\0"), &["--each"], None);
+    assert_eq!((code, err.as_str(), out.lines().count()), (Some(0), "", paths.len()), "{out}");
+    for (path, line) in paths.iter().zip(out.lines()) {
+        let (_, alone, _) = plan_paths(&root, &format!("{path}\0"), &[], None);
+        let path = path.replace('"', "\\\"");
+        assert_eq!(line, format!("{{\"path\":\"{path}\",{}", alone.trim_start_matches('{').trim_end()));
+    }
+    assert!(out.lines().nth(1).is_some_and(|l| !l.contains("true")) && out.lines().nth(4).is_some_and(|l| !l.contains("false")), "{out}");
+    // Nothing to answer isn't an answer.
+    assert_eq!(plan_paths(&root, "", &["--each"], None).0, Some(2));
+    assert_eq!(plan_paths(&root, "a.rs", &["--each", "--check", "rust"], None).0, Some(2));
+    assert_eq!(ci_verdict(&root, &["plan", "--all", "--each"]), (Some(2), String::new()));
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD", "--each"]), (Some(2), String::new()));
+    // The same for a diff.
+    let both = plan_paths(&root, "a.rs\ndocs/a.rs\n", &["--each"], None).1;
+    assert_eq!(ci_verdict(&root, &["plan", "--base", "HEAD^", "--each"]), (Some(0), both));
+}
+
+#[test]
+fn several_checks_are_all_answered_or_none() {
+    let root = repo("several");
+    let file = root.join("output");
+    std::fs::write(&file, "open").expect("write");
+    assert_eq!(plan_paths(&root, "a.rs\n", &["--check", "rust", "--check", "dney"], Some(&file)).0, Some(2));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "open");
+    let (_, out, _) = plan_paths(&root, "a.rs\n", &["--check", "rust", "--check", "deny"], Some(&file));
+    assert_eq!(out, "rust=true\ndeny=false\n");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), format!("open\n{out}"));
+}
+
+#[test]
+fn a_strict_config_judges_a_list_of_paths_too() {
+    let root = repo("strict_paths");
+    std::fs::write(root.join("ci-verdict.toml"), "strict = true\n[check.rust]\npaths = ['*.rs']\n").expect("write");
+    std::fs::write(root.join("new"), "x").expect("write");
+    let last = |stdin: &str| {
+        let (code, _, err) = plan_paths(&root, stdin, &[], None);
+        (code, err.lines().skip(1).map(str::to_owned).collect::<Vec<_>>())
+    };
+    assert_eq!(last("a.rs\n"), (Some(0), vec![]));
+    assert_eq!(last("a.rs\nnew\n"), (Some(2), vec!["- new".into()]), "git doesn't know this file yet");
+    let (code, out, err) = plan_paths(&root, "a.rs\nnew\n", &["--each"], None);
+    assert!(code == Some(2) && out.is_empty() && err.ends_with("- new\n"), "{out}{err}");
+    assert_eq!(last("gone\n"), (Some(0), vec![]));
+    assert_eq!(last("ci-verdict.toml\n"), (Some(2), vec!["- docs/a.rs".into()]), "a file that didn't change");
+    assert_eq!(last("ci-verdict.toml\nnew\n"), (Some(2), vec!["- docs/a.rs".into(), "- new".into()]));
+    std::fs::remove_file(root.join("docs/a.rs")).expect("remove");
+    assert_eq!(last("ci-verdict.toml\n"), (Some(0), vec![]));
+}
+
+#[test]
+fn a_strict_config_asks_git_which_files_are_there() {
+    let root = repo("strict_there");
+    std::fs::create_dir_all(root.join("src/old")).expect("mkdir");
+    std::fs::write(root.join("src/old/x.rs"), "x").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "three"]);
+    let config = "strict = true\n[check.rust]\npaths = ['src/old', '*.rs']\n";
+    let at = |dir: &str, stdin: &str, literal: bool| {
+        std::fs::write(root.join("ci-verdict.toml"), config).expect("write");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        std::fs::write(root.join("list.rs"), stdin).expect("write");
+        command.args(["plan", "--paths"]).arg(root.join("list.rs")).arg("--config").arg(root.join("ci-verdict.toml"));
+        command.current_dir(root.join(dir)).env_remove("GITHUB_OUTPUT");
+        if literal {
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let out = command.output().expect("run ci-verdict");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err.lines().skip(1).map(str::to_owned).collect::<Vec<_>>())
+    };
+    let all = (Some(2), vec!["- docs/a.rs".to_owned(), "- src/old/x.rs".to_owned()]);
+    // From anywhere, and as a hook of `git --literal-pathspecs commit` sees it.
+    for dir in ["", "docs"] {
+        assert_eq!(at(dir, "ci-verdict.toml\n", false), all, "{dir:?}");
+        assert_eq!(at(dir, "ci-verdict.toml\n", true), all, "{dir:?}");
+        assert_eq!(at(dir, "src/old/x.rs\ngone/y\n", false), (Some(2), vec!["- src/old/x.rs".to_owned()]), "{dir:?}");
+    }
+    // A name that can't be looked up is no proof that the file is gone.
+    let long = "x".repeat(300);
+    assert_eq!(at("", &format!("{long}\n"), false), (Some(2), vec![format!("- {long}")]));
+    // Without a work tree there is nothing to ask.
+    let bare = root.join("bare.git");
+    git(&root, &["clone", "-q", "--bare", ".", "bare.git"]);
+    let (list, config) = (root.join("list.rs"), root.join("ci-verdict.toml"));
+    let args = ["plan", "--paths", list.to_str().expect("path"), "--config", config.to_str().expect("path")];
+    assert_eq!(ci_verdict(&bare, &args), (Some(2), String::new()));
+    // Not checked out isn't deleted.
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+    assert!(!root.join("docs/a.rs").exists());
+    assert_eq!(at("src", "ci-verdict.toml\n", false), all);
+    assert_eq!(at("src", "docs/a.rs\n", false), (Some(2), vec!["- docs/a.rs".to_owned()]));
+    // A directory that became a file took its files with it. A link to nowhere is there.
+    std::fs::remove_dir_all(root.join("src/old")).expect("remove");
+    std::fs::write(root.join("src/old"), "x").expect("write");
+    assert_eq!(at("src", "src/old/x.rs\nsrc/old\n", false), (Some(0), vec![]));
+    assert_eq!(at("src", "src/old/new\n", false), (Some(0), vec![]));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", root.join("src/link")).expect("link");
+        assert_eq!(at("src", "src/link\n", false), (Some(2), vec!["- src/link".to_owned()]));
+    }
+}
+
 #[test]
 fn a_subdirectory_sees_every_change_whatever_git_is_set_to_show() {
     let root = repo("relative");

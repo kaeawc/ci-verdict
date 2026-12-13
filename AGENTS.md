@@ -39,14 +39,23 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Releasing
 
-Merging a version change publishes it, so it needs the owner's yes first, unless the version is only faster. Read
-[RELEASING.md](RELEASING.md), which is the same in every tool.
+Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
+[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
 
 ## Main is red
 
 The run's summary has the report of `ci-verdict main` (README): the merges since the last green push, the command that
 reruns the failed job on that commit, and the one that reruns each failed test at the middle merge. Repeat until one
-merge is left, then fix forward. By hand:
+merge is left, then fix forward.
+
+If the test fails on your machine too, [one-unit](https://github.com/kaeawc/one-unit) finds the merge with one command, and
+leaves the checkout alone. Name the test as nextest prints it:
+
+```bash
+one-unit test ci-verdict::cli <name> --range <last green sha>..<red sha>
+```
+
+To rerun one in CI by hand:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'

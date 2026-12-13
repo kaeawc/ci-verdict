@@ -60,6 +60,35 @@ steps:
     run: cargo test
 ```
 
+Give `--check` more than once for several answers from one run, a line each. An unknown name among them, and none is
+written.
+
+For files that aren't in a commit yet, give the paths instead of `--base`:
+
+```bash
+cd "$(git rev-parse --show-toplevel)" # git ls-files starts its paths here
+{
+  git diff --name-only --no-renames -z HEAD &&
+  git ls-files --others --exclude-standard -z # the new files
+} | ci-verdict plan --paths -
+```
+
+`--paths` takes a file or `-`, one path a line or separated by NUL. Without `-z`, git quotes names with unusual characters,
+and those are refused. So is a path that doesn't start at the top, like `./a.rs`, a folder, and a list in which only some
+names end in NUL. An empty list runs everything. With a strict config, a file that is gone from the disk needs no rule, even if it
+is still staged.
+
+To see what each file needs on its own, add `--each`. It prints a line for each path, with the plan as if only that file
+had changed. Run `git ls-files` at the top of the repository here too:
+
+```console
+$ git ls-files -z | ci-verdict plan --paths - --each
+{"path":"README.md","checks":{"rust":{"run":false,"why":"no changed file needs it"}}}
+{"path":"src/main.rs","checks":{"rust":{"run":true,"why":"src/main.rs changed"}}}
+```
+
+With a strict config, one file without a rule is exit 2 and no lines. The message names all such files.
+
 Other events use `--all`, which runs every check and reads no git. An unknown check name, an unreadable diff, or a
 check name that isn't letters, digits, `_` and `-` is exit 2, never `false`.
 

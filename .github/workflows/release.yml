@@ -71,10 +71,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      # Not used by a release. ci.yml asks for them, and can't start without.
-      checks: read
-      pull-requests: read
-      statuses: read
     uses: ./.github/workflows/ci.yml
 
   build:
