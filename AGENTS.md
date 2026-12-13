@@ -7,6 +7,7 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/plan.rs`: the config and the plan for a list of changed paths. No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
+- `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
@@ -38,8 +39,8 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Main is red
 
-`ci-verdict main` (README) lists the merges since the last green commit and prints the command that reruns each failed
-test at the middle one. Repeat until one merge is left, then fix forward. By hand:
+`ci-verdict main` (README) lists the merges since the last green commit, and prints the command that reruns the failed job
+on that commit and the one that reruns each failed test at the middle merge. Repeat until one merge is left, then fix forward. By hand:
 
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'

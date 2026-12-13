@@ -10,6 +10,8 @@ use anyhow::ensure;
 pub(crate) struct Commit {
     pub(crate) sha: String,
     pub(crate) subject: String,
+    /// How it passed on its pull request.
+    pub(crate) notes: Vec<String>,
 }
 
 /// The log of one failed job.
@@ -304,13 +306,16 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     let middle = &commits[commits.len() / 2].sha;
     let mut jobs = HashSet::new();
     let mut details = String::new();
+    let mut on_base = String::new();
     let mut count = 0;
     for log in logs {
         ensure!(!log.job.is_empty(), "{}: the job name is empty", log.file);
         ensure!(jobs.insert(&log.job), "{}: the job `{}` is given twice", log.file, log.job);
         ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
-        let job = format!("gh workflow run {} -f job={} -f ref={middle}", quote(workflow), quote(&log.job));
-        let (notes, commands) = findings(&log.text, &job).map_err(|e| anyhow::anyhow!("{}: {e}", log.file))?;
+        let job = format!("gh workflow run {} -f job={} -f ref=", quote(workflow), quote(&log.job));
+        // Not the failed test alone: it may be newer than the base.
+        let _ = writeln!(on_base, "{job}{base}");
+        let (notes, commands) = findings(&log.text, &format!("{job}{middle}")).map_err(|e| anyhow::anyhow!("{}: {e}", log.file))?;
         count += commands.len();
         let _ = writeln!(details, "\n### {}", log.job);
         for note in notes {
@@ -320,15 +325,31 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
             let _ = writeln!(details, "\n```bash\n{command}\n```");
         }
     }
+    let first = format!(
+        "\nFirst ask whether a merge broke it at all: rerun what failed on the last green commit.\n\n\
+         ```bash\n{on_base}```\n\n\
+         If it fails there too, something outside the repository changed, such as a new advisory, or a merge changed the \
+         workflow, which always comes from main.\n\n\
+         Skip this after you have narrowed the range: its start is then only known to pass what you reran there.\n"
+    );
     let mut out = String::from("## Main is red\n\n");
     if let [only] = commits {
-        let _ = writeln!(out, "`{}` {} is the only merge in the range.\n", short(&only.sha), only.subject);
-        out.push_str("A failure below confirms it. A pass means the failure is flaky, or its cause is outside the range.\n");
+        let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), only.subject);
+        if !only.notes.is_empty() {
+            let _ = writeln!(out, "\n- {}", only.notes.join("\n- "));
+        }
+        out.push_str(&first);
+        out.push_str("\nThen run the commands below on the merge. A failure confirms it. ");
+        out.push_str("A pass means the failure is flaky, or its cause is outside the range.\n");
     } else {
         let _ = writeln!(out, "{} merges in the range, newest first:\n", commits.len());
         for c in commits {
             let _ = writeln!(out, "- `{}` {}", short(&c.sha), c.subject);
+            for note in &c.notes {
+                let _ = writeln!(out, "  - {note}");
+            }
         }
+        out.push_str(&first);
         let _ = writeln!(
             out,
             "\nThe commands below test `{}`, the middle one. Then run `ci-verdict main` again with the same logs and half the range:\n\n\
@@ -370,7 +391,7 @@ mod tests {
 
     fn commits(n: usize) -> Vec<Commit> {
         // Newest first, like git log.
-        (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}") }).collect()
+        (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}"), notes: Vec::new() }).collect()
     }
 
     fn log(job: &str, text: &str) -> Log {
@@ -388,6 +409,11 @@ mod tests {
             .filter_map(|l| l.split_once(" -f test='binary_id(=")?.1.strip_suffix(")'"))
             .map(|filter| filter.replace(") & test(=", " "))
             .collect()
+    }
+
+    /// How many commands rerun something in the range.
+    fn reruns(report: &str) -> usize {
+        report.lines().filter(|l| l.starts_with("gh workflow run") && !l.contains(BASE)).count()
     }
 
     /// A report that reruns the whole job, and no test.
@@ -541,7 +567,7 @@ mod tests {
         // What another run found is still there.
         let out = report_of(&(synthetic(1, &[FAIL_X]) + KILLED)).expect("report");
         assert!(out.contains("test(=t::x)") && out.contains("may be missing"), "{out}");
-        assert_eq!(out.matches("gh workflow run").count(), 2, "the test and the job: {out}");
+        assert_eq!(reruns(&out), 2, "the test and the job: {out}");
     }
 
     #[test]
@@ -570,7 +596,7 @@ mod tests {
         assert_eq!(names(RETRY_CANCELLED), ["fx::cli stops_the_run"]);
         let out = report_of(RETRY_CANCELLED).expect("report");
         assert!(out.contains("2 of 3 tests ran"), "{out}");
-        assert_eq!(out.matches("gh workflow run").count(), 2, "the test and the job: {out}");
+        assert_eq!(reruns(&out), 2, "the test and the job: {out}");
     }
 
     #[test]
@@ -582,7 +608,7 @@ mod tests {
             let out = report_of(text).expect("report");
             assert!(out.contains("`cargo test` seems to have failed"), "{out}");
             assert!(!out.contains("The tests passed") && !out.contains("No test result"), "{out}");
-            assert_eq!(out.matches("gh workflow run").count(), commands, "{out}");
+            assert_eq!(reruns(&out), commands, "{out}");
         }
         // nextest indents what a test prints, and that says `test result: FAILED` too.
         assert!(!report_of(&AND_DOCTEST.replace(doctest, "")).expect("report").contains("`cargo test` seems to have failed"));
@@ -595,7 +621,7 @@ mod tests {
         let flaky = synthetic(0, &[]).replace("\n     Summary [", printed);
         assert!(job_only(&flaky).contains("The tests passed"));
         let failed = synthetic(1, &[FAIL_X]).replace("\n     Summary [", printed);
-        assert_eq!(report_of(&failed).expect("report").matches("gh workflow run").count(), 1);
+        assert_eq!(reruns(&report_of(&failed).expect("report")), 1);
     }
 
     #[test]
@@ -612,8 +638,8 @@ mod tests {
             out.contains(&format!("gh workflow run ci.yml -f job=rust -f ref={sha} -f test='binary_id(=fx::cli) & test(=m::nested_fail)'")),
             "{out}"
         );
-        assert_eq!(out.matches("gh workflow run").count(), 6, "{out}");
-        assert_eq!(out.matches("```bash").count(), 6, "{out}");
+        assert_eq!(reruns(&out), 6, "{out}");
+        assert_eq!(out.matches("```bash").count(), 7, "and the last green commit: {out}");
     }
 
     /// A step as GitHub logs it, after one that passed and before the cleanup.
@@ -731,6 +757,21 @@ mod tests {
                 assert!(out.contains(&format!("- `{}` {}\n", &c.sha[..7], c.subject)), "{n}: {out}");
             }
             assert!(!out.contains("only merge"), "{n}: {out}");
+        }
+    }
+
+    #[test]
+    fn the_last_green_commit_comes_first() {
+        // The whole job, since a test or its binary may not exist there yet.
+        for n in [1, 4] {
+            let out = report("my flow.yml", BASE, &commits(n), &[log("rust", ANSI), log("a b", "x\n")]).expect("report");
+            let want = format!(
+                "\n```bash\ngh workflow run 'my flow.yml' -f job=rust -f ref={BASE}\ngh workflow run 'my flow.yml' -f job='a b' -f ref={BASE}\n```\n"
+            );
+            let (first, rest) = out.split_once(&want).unwrap_or_else(|| panic!("{n}: {out}"));
+            assert!(first.contains("First") && !first.contains("gh workflow run"), "{n}: {out}");
+            assert!(rest.contains("advisory") && rest.contains("changed the workflow") && rest.contains("Skip this after"), "{n}: {out}");
+            assert!(!rest.contains(&format!("ref={BASE}")), "{n}: {out}");
         }
     }
 

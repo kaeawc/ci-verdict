@@ -1,6 +1,7 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
 mod plan;
+mod prs;
 mod red;
 mod result;
 
@@ -61,6 +62,10 @@ enum Cmd {
         /// The log of one failed job, as JOB=FILE. JOB is the workflow's `job` input.
         #[arg(long = "log", value_name = "JOB=FILE", required = true)]
         logs: Vec<String>,
+        /// What `gh pr list --state merged --json number,mergeCommit,statusCheckRollup` printed, in a file: says how each
+        /// merge passed on its pull request.
+        #[arg(long, value_name = "FILE")]
+        prs: Option<PathBuf>,
     },
 }
 
@@ -127,11 +132,16 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             print!("{summary}");
             Ok(if green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Main { base, head, workflow, logs } => {
+        Cmd::Main { base, head, workflow, logs, prs } => {
             let logs = logs.iter().map(|arg| read_log(arg)).collect::<anyhow::Result<Vec<_>>>()?;
             let (base, head) = (commit(&base)?, commit(&head)?);
             ensure!(is_ancestor(&base, &head)?, "{base} is not an ancestor of {head}");
-            print!("{}", red::report(&workflow, &base, &merges(&base, &head)?, &logs)?);
+            let mut merges = merges(&base, &head)?;
+            if let Some(file) = prs {
+                let prs: Vec<prs::Pr> = read_json(&file)?;
+                how_they_passed(&prs, &mut merges, &head, &logs).with_context(|| format!("{}", file.display()))?;
+            }
+            print!("{}", red::report(&workflow, &base, &merges, &logs)?);
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -211,6 +221,64 @@ fn is_ancestor(base: &str, head: &str) -> anyhow::Result<bool> {
     }
 }
 
+/// Notes on each merge what the failed jobs did on its pull request.
+fn how_they_passed(prs: &[prs::Pr], merges: &mut [red::Commit], head: &str, logs: &[red::Log]) -> anyhow::Result<()> {
+    for log in logs {
+        ensure!(prs::knows(prs, &log.job), "no pull request has a check named `{}`", escaped(&log.job));
+    }
+    ensure!(merges.iter().any(|m| prs::merged_as(prs, &m.sha).is_some()), "no pull request is in the range, so list more of them");
+    let mut oldest: Option<&str> = None;
+    for pr in merges.iter().filter_map(|m| prs::merged_as(prs, &m.sha)) {
+        for (_, ran) in logs.iter().flat_map(|log| pr.ran(&log.job)) {
+            if let prs::Ran::Passed(started) = ran {
+                ensure!(prs::is_time(started), "pull request {}: a check that passed has no start time", pr.number);
+                oldest = Some(oldest.map_or(started, |o| o.min(started)));
+            }
+        }
+    }
+    let main = oldest.map(|time| landed(head, time)).transpose()?.unwrap_or_default();
+    for merge in merges {
+        let Some(pr) = prs::merged_as(prs, &merge.sha) else {
+            merge.notes.push("not the merge of a pull request in the list".to_owned());
+            continue;
+        };
+        for log in logs {
+            let ran = pr.ran(&log.job);
+            if ran.is_empty() {
+                merge.notes.push(format!("pull request {} has no check named `{}`", pr.number, log.job));
+            }
+            let several = ran.len() > 1;
+            for (workflow, ran) in ran {
+                let job = if several { format!("`{}` of {}", log.job, escaped(workflow)) } else { format!("`{}`", log.job) };
+                let what = match ran {
+                    prs::Ran::Ended("") => "hadn't finished".to_owned(),
+                    prs::Ran::Ended(how) => format!("didn't pass ({})", escaped(&how.to_lowercase())),
+                    prs::Ran::Passed(started) => format!("passed {}", prs::age(&prs::missed(prs, &main, &merge.sha, started))),
+                };
+                merge.notes.push(format!("on pull request {}, {job} {what}", pr.number));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commits on main up to `head` that landed after `time`, newest first.
+fn landed(head: &str, time: &str) -> anyhow::Result<Vec<prs::Landed>> {
+    let out = Command::new("git")
+        .args(["log", "--first-parent", "--no-show-signature", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", "--format=%H %cd"])
+        .args([&format!("--after={time}"), "--end-of-options", head])
+        .env("TZ", "UTC")
+        .output()
+        .context("start git")?;
+    ensure!(out.status.success(), "git log: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(sha, time)| prs::Landed { sha: sha.to_owned(), time: time.to_owned() })
+        .collect())
+}
+
 /// The merges after `base` up to `head`, newest first.
 fn merges(base: &str, head: &str) -> anyhow::Result<Vec<red::Commit>> {
     let out =
@@ -219,6 +287,6 @@ fn merges(base: &str, head: &str) -> anyhow::Result<Vec<red::Commit>> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .split_terminator('\0')
         .filter_map(|entry| entry.split_once('\x1f'))
-        .map(|(sha, subject)| red::Commit { sha: sha.to_owned(), subject: subject.to_owned() })
+        .map(|(sha, subject)| red::Commit { sha: sha.to_owned(), subject: subject.to_owned(), notes: Vec::new() })
         .collect())
 }
