@@ -159,7 +159,7 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         ("docs/a.rs\n", false, false),
         ("docs/a.rs\na.rs\n", true, false),
         ("docs/a.rs\r\na.rs", true, false),
-        ("docs/a\nb\0a.rs\0", true, false),
+        ("docs/é.rs\0a.rs\0", true, false),
         ("docs/a.rs\0", false, false),
         // In doubt, everything.
         ("", true, true),
@@ -170,6 +170,25 @@ fn a_list_of_paths_is_judged_like_a_diff() {
         let (code, out, err) = plan_paths(&root, stdin, &["--check", "rust", "--check", "deny"], None);
         assert_eq!((code, out), (Some(0), format!("rust={rust}\ndeny={deny}\n")), "{stdin:?} {err}");
         assert!(err.lines().count() == 2 && err.starts_with("ci-verdict: rust: ") && err.contains("\nci-verdict: deny: "), "{err}");
+    }
+    // A list that may not say what git calls the files could hide one of them.
+    for odd in [
+        // Made by two commands, only one with `-z`.
+        "docs/a\0docs/b\na.rs\n",
+        "docs/b\na.rs\ndocs/a\0",
+        // Cut off.
+        "docs/a.rs\0docs/b",
+        "docs/a\ra.rs\r",
+        "\"docs/\\303\\251.rs\"\n",
+        "./ci-verdict.toml\n",
+        "docs/../ci-verdict.toml\n",
+        "/ci-verdict.toml\n",
+        "docs/\n",
+        "docs//a.rs\0",
+        "\u{feff}docs/a.rs\n",
+    ] {
+        let (code, out, err) = plan_paths(&root, odd, &[], None);
+        assert!(code == Some(2) && out.is_empty() && err.starts_with("ci-verdict: --paths: "), "{odd:?} {out}{err}");
     }
     // From a file, with the config's change seen from a subdirectory too.
     std::fs::write(root.join("docs/list"), "ci-verdict.toml\n").expect("write");
@@ -208,6 +227,51 @@ fn a_strict_config_judges_a_list_of_paths_too() {
     assert_eq!(last("ci-verdict.toml\nnew\n"), (Some(2), vec!["- docs/a.rs".into(), "- new".into()]));
     std::fs::remove_file(root.join("docs/a.rs")).expect("remove");
     assert_eq!(last("ci-verdict.toml\n"), (Some(0), vec![]));
+}
+
+#[test]
+fn a_strict_config_asks_git_which_files_are_there() {
+    let root = repo("strict_there");
+    std::fs::create_dir_all(root.join("src/old")).expect("mkdir");
+    std::fs::write(root.join("src/old/x.rs"), "x").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "three"]);
+    let config = "strict = true\n[check.rust]\npaths = ['src/old', '*.rs']\n";
+    let at = |dir: &str, stdin: &str, literal: bool| {
+        std::fs::write(root.join("ci-verdict.toml"), config).expect("write");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        std::fs::write(root.join("list.rs"), stdin).expect("write");
+        command.args(["plan", "--paths"]).arg(root.join("list.rs")).arg("--config").arg(root.join("ci-verdict.toml"));
+        command.current_dir(root.join(dir)).env_remove("GITHUB_OUTPUT");
+        if literal {
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let out = command.output().expect("run ci-verdict");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err.lines().skip(1).map(str::to_owned).collect::<Vec<_>>())
+    };
+    let all = (Some(2), vec!["- docs/a.rs".to_owned(), "- src/old/x.rs".to_owned()]);
+    // From anywhere, and as a hook of `git --literal-pathspecs commit` sees it.
+    for dir in ["", "docs"] {
+        assert_eq!(at(dir, "ci-verdict.toml\n", false), all, "{dir:?}");
+        assert_eq!(at(dir, "ci-verdict.toml\n", true), all, "{dir:?}");
+        assert_eq!(at(dir, "src/old/x.rs\ngone/y\n", false), (Some(2), vec!["- src/old/x.rs".to_owned()]), "{dir:?}");
+    }
+    // Not checked out isn't deleted.
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+    assert!(!root.join("docs/a.rs").exists());
+    assert_eq!(at("src", "ci-verdict.toml\n", false), all);
+    assert_eq!(at("src", "docs/a.rs\n", false), (Some(2), vec!["- docs/a.rs".to_owned()]));
+    // A directory that became a file took its files with it. A link to nowhere is there.
+    std::fs::remove_dir_all(root.join("src/old")).expect("remove");
+    std::fs::write(root.join("src/old"), "x").expect("write");
+    assert_eq!(at("src", "src/old/x.rs\nsrc/old\n", false), (Some(0), vec![]));
+    assert_eq!(at("src", "src/old/new\n", false), (Some(0), vec![]));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nowhere", root.join("src/link")).expect("link");
+        assert_eq!(at("src", "src/link\n", false), (Some(2), vec!["- src/link".to_owned()]));
+    }
 }
 
 #[test]
