@@ -77,8 +77,9 @@ fn main() -> ExitCode {
 fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     match command {
         Cmd::Plan { base, head, all, config, check } => {
-            let text = std::fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
-            let config = Config::parse(&text).with_context(|| format!("{}", config.display()))?;
+            let path = config;
+            let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            let config = Config::parse(&text).with_context(|| format!("{}", path.display()))?;
             if check.is_some() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
                 if let Some(name) = config.names().find(|n| !output_name(n)) {
@@ -86,10 +87,16 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 }
             }
             let plan = if all {
-                config.all()
+                config.all("--all was given")
             } else {
                 let base = base.context("give --base or --all")?;
-                config.plan(&changed(&base, head.as_deref().unwrap_or("HEAD"))?)
+                let changed = changed(&base, head.as_deref().unwrap_or("HEAD"))?;
+                let own = in_repository(&path)?;
+                // A change that narrows the config must not be judged by the narrowed one.
+                match changed.iter().find(|p| own.contains(p)) {
+                    Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
+                    None => config.plan(&changed),
+                }
             };
             match check {
                 None => println!("{}", serde_json::to_string(&plan)?),
@@ -155,6 +162,18 @@ fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8_lossy(&out.stdout).split_terminator('\0').map(str::to_owned).collect())
+}
+
+/// `file` as `changed` would name it, and what it points to if it's a link. Empty outside the repository.
+fn in_repository(file: &Path) -> anyhow::Result<Vec<String>> {
+    let out = git(&["rev-parse", "--show-toplevel"])?;
+    ensure!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let real = |p: &Path| p.canonicalize().with_context(|| format!("resolve {}", p.display()));
+    let root = real(Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')))?;
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let named = real(dir)?.join(file.file_name().unwrap_or_default());
+    let inside = |p: PathBuf| p.strip_prefix(&root).ok().map(|p| p.to_string_lossy().into_owned());
+    Ok([named, real(file)?].into_iter().filter_map(inside).collect())
 }
 
 /// `JOB=FILE`, with the file read.
