@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --quiet https://github.com/tinkworks/ci-setup.git "$RUNNER_TEMP/src"
-          git -C "$RUNNER_TEMP/src" checkout --quiet c7e693011cd8
+          git -C "$RUNNER_TEMP/src" checkout --quiet c7e69308bc6f373a31f4cb8bbd482cb37caeeda6
           cd "$RUNNER_TEMP/src"
           cargo build --quiet --release --locked
       - name: Code and tools
