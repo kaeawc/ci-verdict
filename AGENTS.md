@@ -43,8 +43,10 @@ zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Releasing
 
-Merging a version change publishes it. Do it without asking once the version is ready and has proven its value:
-[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes.
+Dispatching the Release workflow publishes main's newest green commit, and its bump pull request moves main to the
+next version. Do it without asking once the version is ready and has proven its value:
+[RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes. The workflow runs the released
+release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
 
 `scripts/binary.txt` pins the release that `action.yml` and `red-main/action.yml` install. Raise it after a release.
 
