@@ -1,0 +1,67 @@
+name: ci-setup tools proof
+
+# Temporary, on a draft pull request that is closed and never merged. It runs ci-setup main (c7e6930), built here,
+# against curl steps for the same three tools at the same versions. Both fetch the code with ci-setup.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [curl, ci-setup]
+        round: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Build ci-setup, outside the workspace
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/tinkworks/ci-setup.git "$RUNNER_TEMP/src"
+          git -C "$RUNNER_TEMP/src" checkout --quiet c7e693011cd8
+          cd "$RUNNER_TEMP/src"
+          cargo build --quiet --release --locked
+      - name: Code and tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOW: ${{ matrix.how }}
+        run: |
+          set -euo pipefail
+          bin=$RUNNER_TEMP/src/target/release/ci-setup
+          common=(--skip toolchain --skip deps --fetch-depth 2)
+          start=$(date +%s%N)
+          if [[ $HOW == ci-setup ]]; then
+            "$bin" "${common[@]}" --tools-file "$RUNNER_TEMP/src/tools.json" \
+              --tool lock-rules --tool release-plan --tool repo-rules
+          else
+            "$bin" "${common[@]}"
+            mkdir "$RUNNER_TEMP/tools"
+            while read -r tool version sha256; do
+              archive=$tool-x86_64-unknown-linux-musl-v$version.tar.gz
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/tinkworks/$tool/releases/download/v$version/$archive"
+              echo "$sha256  $RUNNER_TEMP/$archive" | sha256sum --check --quiet
+              tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/tools" "$tool"
+            done <<'EOF'
+          lock-rules 0.5.1 ca8f4272f9975f0fc5211da7e0541620d40ee366d385a8897f75157799539d74
+          release-plan 0.3.0 9be3d4a18256ed3ecc0104519587e268ec2cbe8d86de0bd3e4facb558eff0399
+          repo-rules 0.3.0 135c6b4ac2f2259aa7c38ecf63c64f6c6be1165672cdca8b7705a201e1c8cb68
+          EOF
+            echo "$RUNNER_TEMP/tools" >>"$GITHUB_PATH"
+          fi
+          end=$(date +%s%N)
+          echo "RESULT how=$HOW ms=$(((end - start) / 1000000))"
+      - name: Run the tools
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -uo pipefail
+          status=0
+          lock-rules --version; release-plan --version; repo-rules --version
+          repo-rules check || status=1
+          lock-rules --base HEAD^1 --warn duplicate --warn source || status=1
+          release-plan pr --branch "$HEAD_REF" --base HEAD^1 || status=1
+          exit $status
