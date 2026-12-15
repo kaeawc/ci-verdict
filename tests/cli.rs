@@ -1663,3 +1663,127 @@ fn workflows_required_and_outside_come_from_the_command_line() {
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("--outside") && out.contains("deliberately left out") && out.contains("with its reason"), "{out}");
 }
+
+/// `plan` with `GITHUB_JOB` and `GITHUB_WORKFLOW_REF` set, and the rest of the GitHub environment cleared.
+fn ci_verdict_job(root: &Path, args: &[&str], job: &str, workflow_ref: &str) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(args)
+        .current_dir(root)
+        .env_remove("GITHUB_OUTPUT")
+        .env("GITHUB_JOB", job)
+        .env("GITHUB_WORKFLOW_REF", workflow_ref)
+        .output()
+        .expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+const WORKFLOW_REF: &str = "o/r/.github/workflows/ci.yml@refs/pull/1/merge";
+
+/// A repository whose `ci.yml` has jobs `a` and `b`, and a second commit editing only `b`'s block.
+fn workflow_repo(name: &str, config: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".github/workflows")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("ci-verdict.toml"), config).expect("write");
+    let workflow = "on:\n  pull_request:\njobs:\n  a:\n    runs-on: x\n  b:\n    runs-on: x\n";
+    std::fs::write(root.join(".github/workflows/ci.yml"), workflow).expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    std::fs::write(root.join(".github/workflows/ci.yml"), workflow.replace("  b:\n    runs-on: x", "  b:\n    runs-on: y")).expect("write");
+    git(&root, &["commit", "-qam", "two"]);
+    root
+}
+
+#[test]
+fn a_workflow_edit_outside_a_jobs_block_is_not_its_input() {
+    let config =
+        "[check.a]\npaths = ['.github/workflows/ci.yml']\n[check.b]\npaths = ['.github/workflows/ci.yml']\n[check.typos]\nalways = true\n";
+    let root = workflow_repo("workflow_scoped", config);
+    // The edit is in `b`'s block: not an input of `a`, and the reason says so on stderr.
+    let (code, out, err) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--check", "a"], "a", WORKFLOW_REF);
+    assert_eq!((code, out.as_str()), (Some(0), "a=false\n"), "{err}");
+    assert!(
+        err.contains("ci-verdict: .github/workflows/ci.yml changed outside job a's block and the blocks it needs: not its input\n"),
+        "{err}"
+    );
+    assert!(err.contains("ci-verdict: a: only .github/workflows/ci.yml changed, outside job a's block"), "{err}");
+    // The same edit is an input of `b`.
+    let (code, out, err) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--check", "b"], "b", WORKFLOW_REF);
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "b=true\n", "ci-verdict: b: .github/workflows/ci.yml changed\n"));
+    // As the only change, the plan is only the always checks.
+    let (code, out, _) = ci_verdict_job(&root, &["plan", "--base", "HEAD^"], "a", WORKFLOW_REF);
+    assert_eq!(code, Some(0));
+    let plan: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(plan["checks"]["a"]["run"], false, "{out}");
+    assert_eq!(plan["checks"]["b"]["run"], false, "{out}");
+    assert_eq!(plan["checks"]["typos"]["run"], true, "{out}");
+    // `--each` gives the scoped-out file that plan too.
+    let (code, out, _) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--each"], "a", WORKFLOW_REF);
+    assert_eq!(code, Some(0));
+    let line: serde_json::Value = serde_json::from_str(out.lines().next().expect("one line")).expect("json");
+    assert_eq!(line["path"], ".github/workflows/ci.yml", "{out}");
+    assert_eq!(line["checks"]["a"]["run"], false, "{out}");
+    assert_eq!(line["checks"]["typos"]["run"], true, "{out}");
+    assert!(line["checks"]["typos"]["why"].as_str().expect("why").contains("outside job a's block"), "{out}");
+    // Without the job, or of another workflow, nothing is scoped.
+    for (job, reference) in [("", WORKFLOW_REF), ("a", ""), ("a", "o/r/.github/workflows/other.yml@refs/pull/1/merge")] {
+        let (code, out, _) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--check", "a"], job, reference);
+        assert_eq!((code, out.as_str()), (Some(0), "a=true\n"), "job {job:?} ref {reference:?}");
+    }
+}
+
+#[test]
+fn a_workflow_reader_is_never_scoped() {
+    let config =
+        "workflow_readers = ['a']\n[check.a]\npaths = ['.github/workflows/ci.yml']\n[check.b]\npaths = ['.github/workflows/ci.yml']\n";
+    let root = workflow_repo("workflow_reader", config);
+    let (code, out, err) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--check", "a"], "a", WORKFLOW_REF);
+    assert_eq!((code, out.as_str()), (Some(0), "a=true\n"), "{err}");
+    assert!(!err.contains("changed outside job"), "{err}");
+}
+
+#[test]
+fn strict_refuses_a_file_without_a_rule_before_any_scoping() {
+    let config = "strict = true\n[check.typos]\nalways = true\n";
+    let root = workflow_repo("workflow_strict", config);
+    let (code, out, err) = ci_verdict_job(&root, &["plan", "--base", "HEAD^", "--check", "typos"], "a", WORKFLOW_REF);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains(".github/workflows/ci.yml"), "{err}");
+}
+
+#[test]
+fn contains_reads_the_changed_files_in_a_repository() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contains_e2e");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let config = "[check.rust]\npaths = ['**/*.rs']\n[check.loom]\npaths = ['Cargo.lock']\ncontains = ['cfg(loom)']\n";
+    std::fs::write(root.join("ci-verdict.toml"), config).expect("write");
+    std::fs::write(root.join("src/a.rs"), "fn a() {}\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "one"]);
+    std::fs::write(root.join("src/a.rs"), "#[cfg(loom)]\nfn a() {}\n").expect("write");
+    git(&root, &["commit", "-qam", "loom"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "loom", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "loom=true\nrust=true\n"), "{err}");
+    assert!(err.contains("ci-verdict: loom: src/a.rs contains `cfg(loom)`\n"), "{err}");
+    // Without the needle the check does not run, though the file still changed.
+    std::fs::write(root.join("src/a.rs"), "// no loom here\nfn a() {}\n").expect("write");
+    git(&root, &["commit", "-qam", "plain"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "loom", "--check", "rust"]);
+    assert_eq!((code, out.as_str()), (Some(0), "loom=false\nrust=true\n"), "{err}");
+    // `--paths` reads the work tree too, committed or not.
+    assert_eq!(plan_paths(&root, "src/a.rs\n", &["--check", "loom"], None).1, "loom=false\n");
+    std::fs::write(root.join("src/a.rs"), "#[cfg(loom)]\nfn a() {}\n").expect("write");
+    assert_eq!(plan_paths(&root, "src/a.rs\n", &["--check", "loom"], None).1, "loom=true\n");
+    // A deleted file holds nothing.
+    std::fs::remove_file(root.join("src/a.rs")).expect("remove");
+    assert_eq!(plan_paths(&root, "src/a.rs\n", &["--check", "loom"], None).1, "loom=false\n");
+    // A file a sparse checkout leaves out is absent but not deleted: it runs the check.
+    git(&root, &["restore", "src/a.rs"]);
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/*", "!/src/"]);
+    assert!(!root.join("src/a.rs").exists());
+    assert_eq!(plan_paths(&root, "src/a.rs\n", &["--check", "loom"], None).1, "loom=true\n");
+    git(&root, &["sparse-checkout", "disable"]);
+}

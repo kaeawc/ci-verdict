@@ -65,6 +65,29 @@ runs every check with `crates`. A new dependency needs no change to the config. 
 config, through `cargo metadata --offline`. If the `cargo` on the PATH is too old for it, the toolchain that the repository
 pins is asked, and rustup may then install that first.
 
+A check can also run on what a changed file contains, with literal `contains` substrings:
+
+```toml
+[check.loom]
+paths = ["Cargo.lock"]
+contains = ["cfg(loom)", "[target.'cfg(loom)'.dev-dependencies]"]
+```
+
+`contains` is an additional, independent trigger, not gated by `paths`: the check runs when a changed file's
+contents hold a substring, whatever its path. The library's `Config::plan` sees paths only, so a `contains`
+check runs there; the command reads the changed files (at most 1 MiB each — a larger or unreadable file
+counts as maybe containing one, so the check runs, and a deleted file holds nothing). `contains` covers no
+path: it is no rule for `strict`, and stops no file from running everything.
+
+In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
+(`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
+it transitively `needs:`, is not its input, and the reason is said on stderr. If that was the only change,
+only the always checks run. Jobs that read workflow files themselves are listed in the top-level
+`workflow_readers` setting and are never scoped. When the two versions can't be compared — a workflow
+added or deleted, anything outside `jobs:` changed, or text that can't be read as a workflow — the file
+is an input of every job, as it always is with `--paths` and `--all`. A strict config is checked before
+any scoping, on the unscoped list.
+
 Some things still need a path: what the code reads from another folder, with `include_str!`, `#[path]` or a link, and the manifest of
 a crate that isn't built but is in the workspace, if an error in it should run the check. Of a package at the top of the repository only
 the code counts (`src`, `tests`, `benches`, `examples`, `build.rs` and its targets' folders), and its other files need a rule.
@@ -226,8 +249,9 @@ The same decisions without git, files or a process to start:
 cargo add ci-verdict --no-default-features
 ```
 
-`Config::new` takes the settings as data and `Config::parse` as TOML, `Config::plan` says what to run and why, and `judge` is
-`result`. Paths and configs can come from strangers: [the documentation](https://docs.rs/ci-verdict) says which limits hold.
+`Config::new` takes the settings as data and `Config::parse` as TOML, `Config::plan` says what to run and why
+(paths only, so a `contains` check runs there), `Config::plan_with_contents` takes the changed files' texts
+too, and `judge` is `result`. Paths and configs can come from strangers: [the documentation](https://docs.rs/ci-verdict) says which limits hold.
 
 ## Exit codes
 

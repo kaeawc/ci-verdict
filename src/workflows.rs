@@ -7,7 +7,7 @@
 //! with the same key twice is an error. What it leaves as a `BadValue` -- an alias to nothing, a
 //! scalar that didn't parse under its tag -- is refused here wherever a judged field holds one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::bail;
 use saphyr::{LoadableYamlNode, Scalar, Yaml};
@@ -103,6 +103,121 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         found.extend(trigger_problems(file, &top, check)?);
     }
     Ok(found)
+}
+
+/// The jobs of a workflow that an edit from `old` to `new` is an input of: a job whose parsed mapping
+/// differs between the two versions, or that one version lacks, and every job that transitively
+/// `needs:` one of those (the `needs:` of both versions). `None` -- an input of every job -- when
+/// anything outside `jobs:` differs, or when either text can't be read as one workflow. The
+/// comparison is of what the YAML means, so a comment, a quoting or the order of jobs is no edit.
+pub(crate) fn jobs_touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
+    let (old, new) = (parsed_workflow(old)?, parsed_workflow(new)?);
+    if old.outside != new.outside {
+        return None;
+    }
+    let mut touched: BTreeSet<String> =
+        old.jobs.keys().chain(new.jobs.keys()).filter(|id| old.jobs.get(*id) != new.jobs.get(*id)).cloned().collect();
+    loop {
+        let mut added: Vec<String> = Vec::new();
+        for version in [&old, &new] {
+            for (job, needs) in &version.needs {
+                if !touched.contains(job) && needs.iter().any(|need| touched.contains(need)) {
+                    added.push(job.clone());
+                }
+            }
+        }
+        if added.is_empty() {
+            return Some(touched);
+        }
+        touched.extend(added);
+    }
+}
+
+/// A workflow as it is compared between two versions: everything but its `jobs:` as one canonical
+/// text, each job's mapping as one, and what each job needs.
+struct Parsed {
+    outside: String,
+    jobs: BTreeMap<String, String>,
+    needs: BTreeMap<String, Vec<String>>,
+}
+
+/// `text` read as one workflow, or `None` for anything that can't be read as one.
+fn parsed_workflow(text: &str) -> Option<Parsed> {
+    let docs = Yaml::load_from_str(text).ok()?;
+    if docs.len() != 1 {
+        return None;
+    }
+    let top = entries_of("", &docs[0], "the workflow").ok()?;
+    let is_jobs = |key: &Yaml<'_>| matches!(plain(key), Yaml::Value(Scalar::String(s)) if s.as_ref() == "jobs");
+    if top.iter().filter(|(key, _)| is_jobs(key)).count() > 1 {
+        return None;
+    }
+    let mut outside: Vec<String> = Vec::new();
+    for (key, value) in &top {
+        if !is_jobs(key) {
+            outside.push(framed(format!("{}={}", framed(canonical(key)?), framed(canonical(value)?))));
+        }
+    }
+    outside.sort();
+    let (mut jobs, mut needs) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(jobs_node) = field(&top, "jobs")
+        && !is_null(jobs_node)
+    {
+        for (id_node, job_node) in entries_of("", jobs_node, "jobs").ok()? {
+            let id = key_text("", id_node, "a job id").ok()?;
+            if id.is_empty() || is_null(job_node) {
+                return None;
+            }
+            let fields = entries_of("", job_node, "a job").ok()?;
+            let job_needs = match field(&fields, "needs") {
+                None => Vec::new(),
+                Some(node) => name_list("", node, "its needs", false).ok()?,
+            };
+            if jobs.insert(id.clone(), canonical(job_node)?).is_some() {
+                return None;
+            }
+            needs.insert(id, job_needs);
+        }
+    }
+    Some(Parsed { outside: outside.join(","), jobs, needs })
+}
+
+/// `s` with its length in front, so two different values can't read as one when canonical texts are
+/// joined: an author who can edit a workflow could otherwise craft strings whose joins collide, and
+/// make a touched job look untouched.
+fn framed(s: String) -> String {
+    format!("{}:{s}", s.len())
+}
+
+/// A YAML value as canonical text: mappings by their entries in any order (a merge key's entries
+/// brought in, as [`entries_of`] reads them), sequences in order, scalars as parsed. `None` for what
+/// didn't parse or wasn't resolved.
+fn canonical(node: &Yaml<'_>) -> Option<String> {
+    match plain(node) {
+        Yaml::Value(Scalar::Null) => Some("null".to_owned()),
+        Yaml::Value(Scalar::Boolean(b)) => Some(format!("bool:{b}")),
+        Yaml::Value(Scalar::Integer(i)) => Some(format!("int:{i}")),
+        Yaml::Value(Scalar::FloatingPoint(f)) => Some(format!("float:{}", f.to_bits())),
+        Yaml::Value(Scalar::String(s)) => Some(format!("str:{s:?}", s = s.clone().into_owned())),
+        Yaml::Sequence(seq) => {
+            let mut out = String::from("[");
+            for item in seq {
+                out.push_str(&framed(canonical(item)?));
+                out.push(',');
+            }
+            Some(out + "]")
+        }
+        Yaml::Mapping(_) => {
+            let entries = entries_of("", node, "a mapping").ok()?;
+            let mut parts: Vec<String> = Vec::new();
+            for (key, value) in entries {
+                parts.push(framed(format!("{}={}", framed(canonical(key)?), framed(canonical(value)?))));
+            }
+            parts.sort();
+            Some(format!("{{{}}}", parts.join(",")))
+        }
+        _ => None,
+    }
 }
 
 /// The problems with one job that posts a required check: its `if:`, its `continue-on-error:`, and
@@ -628,6 +743,99 @@ jobs:
         // A name given twice judges the job once.
         let found = check_required(text, &["gate", "gate"]);
         assert_eq!(found.iter().filter(|p| p.contains("doesn't run on")).count(), 1, "{found:?}");
+    }
+
+    const JOBS_OLD: &str = "\
+on:
+  pull_request:
+env:
+  A: 1
+jobs:
+  static:
+    runs-on: x
+    steps:
+      - run: a
+  lint:
+    runs-on: x
+    steps:
+      - run: b
+  test:
+    runs-on: x
+    steps:
+      - run: c
+  semver:
+    needs: static
+    runs-on: x
+  ci:
+    needs: [static, lint, test, semver]
+    runs-on: x
+";
+
+    fn touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
+        jobs_touched(old, new)
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "the comparisons are against an Option")]
+    fn set(names: &[&str]) -> Option<BTreeSet<String>> {
+        Some(names.iter().map(|n| (*n).to_owned()).collect())
+    }
+
+    #[test]
+    fn an_edit_touches_its_job_and_the_jobs_that_need_it() {
+        assert_eq!(touched(JOBS_OLD, JOBS_OLD), set(&[]));
+        let edit = |from: &str, to: &str| JOBS_OLD.replacen(from, to, 1);
+        assert_eq!(touched(JOBS_OLD, &edit("  static:\n", "  static:\n    timeout-minutes: 5\n")), set(&["ci", "semver", "static"]));
+        assert_eq!(touched(JOBS_OLD, &edit("  semver:\n", "  semver:\n    timeout-minutes: 5\n")), set(&["ci", "semver"]));
+        assert_eq!(touched(JOBS_OLD, &edit("  ci:\n", "  ci:\n    timeout-minutes: 5\n")), set(&["ci"]));
+        // A `needs:` rewritten as a block list, with an edit to `lint`: `semver` and `ci` follow.
+        let both = edit("  lint:\n", "  lint:\n    timeout-minutes: 5\n").replacen("needs: static", "needs:\n      - static", 1);
+        assert_eq!(touched(JOBS_OLD, &both), set(&["ci", "lint", "semver"]));
+        // A renamed job is touched under both names, and what needed the old name follows it.
+        assert_eq!(touched(JOBS_OLD, &edit("  test:\n", "  tests:\n")), set(&["ci", "test", "tests"]));
+        // An added job touches itself; a removed one touches itself and what needed it.
+        assert_eq!(touched(JOBS_OLD, &format!("{JOBS_OLD}  extra:\n    runs-on: x\n")), set(&["extra"]));
+        let removed = JOBS_OLD.replacen("  lint:\n    runs-on: x\n    steps:\n      - run: b\n", "", 1);
+        assert_eq!(touched(JOBS_OLD, &removed), set(&["ci", "lint"]));
+    }
+
+    #[test]
+    fn an_edit_outside_the_jobs_touches_every_job() {
+        assert_eq!(touched(JOBS_OLD, &JOBS_OLD.replacen("  A: 1", "  A: 2", 1)), None);
+        assert_eq!(touched(JOBS_OLD, &JOBS_OLD.replacen("pull_request:", "push:", 1)), None);
+        assert_eq!(touched(JOBS_OLD, &JOBS_OLD.replacen("on:\n", "name: w\non:\n", 1)), None);
+    }
+
+    #[test]
+    fn a_comment_or_quoting_only_edit_touches_nothing() {
+        // Comments are not part of the parsed workflow, and neither is how a key is quoted.
+        let commented = JOBS_OLD.replacen("  static:\n", "  # builds nothing\n  \"static\": # the static job\n", 1);
+        assert_eq!(touched(JOBS_OLD, &commented), set(&[]));
+        // The order jobs are written in is not either.
+        let lint = "  lint:\n    runs-on: x\n    steps:\n      - run: b\n";
+        let test = "  test:\n    runs-on: x\n    steps:\n      - run: c\n";
+        let swapped = JOBS_OLD.replacen(lint, "@@TEST@@", 1).replacen(test, lint, 1).replacen("@@TEST@@", test, 1);
+        assert_eq!(touched(JOBS_OLD, &swapped), set(&[]));
+        // An anchor resolved to the value it names is the same edit as writing the value.
+        let anchored = JOBS_OLD.replacen("  static:\n", "  static:\n    timeout-minutes: &t 5\n", 1);
+        let plain = JOBS_OLD.replacen("  static:\n", "  static:\n    timeout-minutes: 5\n", 1);
+        assert_eq!(touched(JOBS_OLD, &anchored), set(&["ci", "semver", "static"]));
+        assert_eq!(touched(&plain, &anchored), set(&[]));
+    }
+
+    #[test]
+    fn a_workflow_that_cannot_be_read_touches_every_job() {
+        for new in [
+            "",
+            "on: [pull_request\njobs:\n  ci:\n    runs-on: x\n",
+            "on: [pull_request]\n---\non: [push]\n",
+            "just words\n",
+            &JOBS_OLD.replacen("jobs:\n", "jobs: nope\n", 1),
+            &JOBS_OLD.replacen("  ci:\n    needs: [static, lint, test, semver]\n    runs-on: x\n", "  ci: nope\n", 1),
+            &JOBS_OLD.replacen("- run: a", "- run: *nope", 1),
+        ] {
+            assert_eq!(touched(JOBS_OLD, new), None, "{new:?}");
+            assert_eq!(touched(new, JOBS_OLD), None, "{new:?}");
+        }
     }
 
     #[test]

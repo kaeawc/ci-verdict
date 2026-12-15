@@ -23,16 +23,21 @@ pub struct Settings {
     /// anything: ask [`Config::covers`].
     #[serde(default)]
     pub strict: bool,
+    /// Jobs that read workflow files themselves, so a change to a workflow is always an input of theirs.
+    /// [`Config::plan`] and [`Config::plan_with_contents`] ignore it: the command uses it when it scopes a
+    /// workflow change to the jobs whose blocks it touches.
+    #[serde(default)]
+    pub workflow_readers: Vec<String>,
     /// The checks by name.
     pub check: BTreeMap<String, CheckSettings>,
 }
 
-/// When a check runs: always, or for the paths and crates it names.
+/// When a check runs: always, or for the paths and crates it names, or for what a changed file contains.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CheckSettings {
-    /// For every change. Then `paths` and `crates` must be empty.
+    /// For every change. Then `paths`, `crates` and `contains` must be empty.
     #[serde(default)]
     pub always: bool,
     /// When one of these paths changed.
@@ -41,6 +46,15 @@ pub struct CheckSettings {
     /// When one of these crates of the workspace changed, or one that they build from.
     #[serde(default)]
     pub crates: Vec<String>,
+    /// Also when a changed file's contents hold one of these substrings (literal, not a pattern). This is an
+    /// additional, independent trigger: it is not gated by `paths`, so a check such as loom's is
+    /// `paths = ["Cargo.lock"]` with `contains = ["cfg(loom)", "[target.'cfg(loom)'.dev-dependencies]"]` --
+    /// the lockfile runs it, and so does any changed file holding a needle. `contains` covers no path, for
+    /// `strict` or [`Config::covers`], and stops no file from running everything. [`Config::plan`] cannot
+    /// see contents, so a `contains` check runs there; [`Config::plan_with_contents`] runs it only when a
+    /// changed file holds a needle, or when one can't be read.
+    #[serde(default)]
+    pub contains: Vec<String>,
 }
 
 impl Settings {
@@ -90,6 +104,8 @@ pub struct Config {
     strict: bool,
     /// Whether each always runs.
     checks: BTreeMap<String, bool>,
+    /// The substrings each check also looks for, by its place in the list.
+    contains: Vec<Vec<String>>,
 }
 
 /// What each check has to do.
@@ -137,11 +153,16 @@ impl Config {
         let patterns = |list: &[String], to: Use| list.iter().map(|p| (p.clone(), to)).collect::<Vec<_>>();
         let mut all = patterns(&settings.full, Use::Full);
         all.extend(patterns(&settings.nothing, Use::Nothing));
-        let (mut checks, mut folders) = (BTreeMap::new(), Vec::new());
+        let (mut checks, mut folders, mut contains) = (BTreeMap::new(), Vec::new(), Vec::new());
         for (place, (name, c)) in settings.check.into_iter().enumerate() {
-            if c.always == (!c.paths.is_empty() || !c.crates.is_empty()) {
-                return Err(Error(format!("check `{name}`: set either `paths`, `crates` or both, or `always = true`")).into());
+            if c.always == (!c.paths.is_empty() || !c.crates.is_empty() || !c.contains.is_empty()) {
+                return Err(Error(format!("check `{name}`: set either `paths`, `crates` and/or `contains`, or `always = true`")).into());
             }
+            // An empty substring is in every text, so it would run the check for any change that has a file.
+            if c.contains.iter().any(String::is_empty) {
+                return Err(Error(format!("check `{name}`: `contains` has an empty substring, which is in every file")).into());
+            }
+            contains.push(c.contains.clone());
             if !c.crates.is_empty() {
                 let found = find(&name, &c.crates)?;
                 if found.is_empty() {
@@ -157,7 +178,7 @@ impl Config {
             checks.insert(name, c.always);
         }
         let globs = Globs::new(all.iter().map(|(pattern, _)| pattern))?;
-        Ok(Self { globs, uses: all.into_iter().map(|(_, to)| to).collect(), folders, strict: settings.strict, checks })
+        Ok(Self { globs, uses: all.into_iter().map(|(_, to)| to).collect(), folders, strict: settings.strict, checks, contains })
     }
 
     /// The names of the checks, sorted.
@@ -175,6 +196,12 @@ impl Config {
         Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
     }
 
+    /// Only the checks that always run, each with `why` -- for a change that, once what is not an input of
+    /// the job being asked is set aside, leaves nothing for the other checks.
+    pub fn only_always(&self, why: &str) -> Plan {
+        Plan { checks: self.checks.iter().map(|(name, always)| (name.clone(), Check { run: *always, why: why.into() })).collect() }
+    }
+
     /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that takes too many steps.
     pub fn covers(&self, path: &str) -> bool {
         let matches = self.globs.search(MAX_STEPS).find(path).map(|found| !found.is_empty());
@@ -187,7 +214,18 @@ impl Config {
     /// In doubt everything runs: without any path, for a path that nothing covers or that git wouldn't write like this, such as
     /// `./a`, and for a change that takes too many steps to look at. Each byte of a path takes one for each place in the
     /// patterns that it can still be at. A backslash is part of a name, as it is for git.
+    ///
+    /// Paths alone can't tell whether a changed file contains a check's `contains` substrings, so such a check
+    /// runs here: [`Config::plan_with_contents`] is the one that can leave it out.
     pub fn plan(&self, changed: &[String]) -> Plan {
+        self.plan_with_contents(changed, &|_| None)
+    }
+
+    /// [`Config::plan`], with the contents of the changed files: `read` gives a changed path's text, or
+    /// `None` when it is unknown, unreadable or too large to give. A `contains` check then runs when a
+    /// changed file's text holds one of its substrings, and also when any changed file's text is unknown --
+    /// unknown never proves absence. A file read as `Some("")`, such as a deleted one, holds nothing.
+    pub fn plan_with_contents(&self, changed: &[String], read: &dyn Fn(&str) -> Option<String>) -> Plan {
         if changed.is_empty() {
             return self.all("no changed files found, so everything runs");
         }
@@ -223,15 +261,55 @@ impl Config {
         if let Some(path) = unknown {
             return self.all(&format!("nothing in the config covers {}, so everything runs", shown(path)));
         }
-        let decide = |((name, always), first): ((&String, &bool), Option<&String>)| {
+        // What a changed file contains, for the checks that haven't run yet. The reader is called per
+        // check and file and its text dropped straight away, so a caller handing over file contents
+        // bounds the memory here by one file, however many files changed.
+        let mut holds: Vec<Option<String>> = vec![None; self.checks.len()];
+        for (place, needles) in self.contains.iter().enumerate() {
+            if needles.is_empty() || first[place].is_some() || self.checks.values().nth(place) == Some(&true) {
+                continue;
+            }
+            let (mut found, mut unreadable): (Option<(&String, &String)>, Option<&String>) = (None, None);
+            'files: for path in changed {
+                match read(path) {
+                    None => {
+                        let _ = unreadable.get_or_insert(path);
+                    }
+                    Some(text) if !text.is_empty() => {
+                        for needle in needles {
+                            if text.contains(needle.as_str()) {
+                                found = Some((path, needle));
+                                break 'files;
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            holds[place] = match found {
+                Some((path, needle)) => Some(format!("{} contains `{}`", shown(path), shown(needle))),
+                None => unreadable.map(|path| {
+                    format!(
+                        "can't read {}, so it runs: whether a changed file contains `{}`, which paths alone can't tell",
+                        shown(path),
+                        shown(&needles[0])
+                    )
+                }),
+            };
+        }
+        let mut checks = BTreeMap::new();
+        for (((name, always), first), held) in self.checks.iter().zip(first).zip(holds) {
             let (run, why) = match first {
                 _ if *always => (true, "always runs".into()),
                 Some(path) => (true, format!("{} changed", shown(path))),
-                None => (false, "no changed file needs it".into()),
+                None => match held {
+                    Some(why) => (true, why),
+                    None => (false, "no changed file needs it".into()),
+                },
             };
-            (name.clone(), Check { run, why })
-        };
-        Plan { checks: self.checks.iter().zip(first).map(decide).collect() }
+            checks.insert(name.clone(), Check { run, why });
+        }
+        Plan { checks }
     }
 }
 
@@ -249,8 +327,8 @@ fn limit(settings: &Settings) -> Result<(), Error> {
         return Err(Error("no checks".into()));
     }
     let checks = settings.check.values();
-    let lists = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().flat_map(|c| [&c.paths, &c.crates]));
-    let texts = || lists().flatten().chain(settings.check.keys());
+    let lists = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().flat_map(|c| [&c.paths, &c.crates, &c.contains]));
+    let texts = || lists().flatten().chain(settings.check.keys()).chain(settings.workflow_readers.iter());
     if texts().count() > MAX_ENTRIES {
         return Err(Error(format!("more than {MAX_ENTRIES} checks, patterns and crates")));
     }
@@ -313,10 +391,74 @@ mod tests {
 
     #[test]
     fn a_check_that_could_never_run_is_refused() {
-        for bad in
-            ["", "[check.a]\n", "[check.a]\nalways = true\npaths = ['x']\n", "[check.a]\npath = ['x']\n", "[check.a]\npaths = ['[']\n"]
-        {
+        for bad in [
+            "",
+            "[check.a]\n",
+            "[check.a]\ncontains = []\n",
+            "[check.a]\nalways = true\npaths = ['x']\n",
+            "[check.a]\nalways = true\ncontains = ['x']\n",
+            "[check.a]\ncontains = ['']\n",
+            "[check.a]\npath = ['x']\n",
+            "[check.a]\npaths = ['[']\n",
+        ] {
             assert!(Config::parse(bad).is_err(), "{bad:?}");
         }
+        let refused = Config::parse("[check.a]\n").expect_err("an empty check");
+        assert!(refused.to_string().contains("contains"), "{refused}");
+        assert!(Config::parse("[check.a]\ncontains = ['x']\n").is_ok(), "a check with only `contains`");
+    }
+
+    const CONTAINS: &str = "[check.rust]\npaths = ['**/*.rs']\n[check.loom]\npaths = ['Cargo.lock']\ncontains = ['cfg(loom)']\n";
+
+    #[test]
+    fn contains_runs_the_check_when_a_changed_file_holds_a_needle() {
+        let config = Config::parse(CONTAINS).unwrap();
+        let read = |path: &str| match path {
+            "src/a.rs" => Some("#[cfg(loom)]\nfn a() {}\n".to_owned()),
+            "src/b.rs" => Some("fn b() {}\n".to_owned()),
+            _ => Some(String::new()),
+        };
+        let held = config.plan_with_contents(&["src/a.rs".to_owned()], &read);
+        assert!(held.checks["loom"].run && held.checks["loom"].why == "src/a.rs contains `cfg(loom)`", "{held:?}");
+        let lacking = config.plan_with_contents(&["src/b.rs".to_owned()], &read);
+        assert!(!lacking.checks["loom"].run && lacking.checks["loom"].why == "no changed file needs it", "{lacking:?}");
+        // The paths trigger is independent: it runs the check even for a file proved empty.
+        let locked = config.plan_with_contents(&["Cargo.lock".to_owned()], &read);
+        assert!(locked.checks["loom"].run && locked.checks["loom"].why == "Cargo.lock changed", "{locked:?}");
+    }
+
+    #[test]
+    fn contains_runs_when_the_text_is_unknown_and_not_when_a_file_is_gone() {
+        let config = Config::parse(CONTAINS).unwrap();
+        let unknown = config.plan_with_contents(&["src/b.rs".to_owned()], &|_| None);
+        assert!(unknown.checks["loom"].run && unknown.checks["loom"].why.contains("can't read src/b.rs"), "{unknown:?}");
+        let gone = config.plan_with_contents(&["src/b.rs".to_owned()], &|_| Some(String::new()));
+        assert!(!gone.checks["loom"].run, "{gone:?}");
+        // Without a reader, paths alone can't tell, so a `contains` check runs.
+        let planned = config.plan(&["src/b.rs".to_owned()]);
+        assert!(
+            planned.checks["loom"].run
+                && planned.checks["loom"].why.contains("whether a changed file contains `cfg(loom)`")
+                && planned.checks["loom"].why.contains("which paths alone can't tell"),
+            "{planned:?}"
+        );
+        // A needle found in a later file is named even though an earlier one couldn't be read.
+        let read = |path: &str| (path == "src/a.rs").then(|| "#[cfg(loom)]\n".to_owned());
+        let both = config.plan_with_contents(&["src/b.rs".to_owned(), "src/a.rs".to_owned()], &read);
+        assert!(both.checks["loom"].run && both.checks["loom"].why == "src/a.rs contains `cfg(loom)`", "{both:?}");
+    }
+
+    #[test]
+    fn contains_covers_nothing_for_strict() {
+        let config = Config::parse("strict = true\n[check.loom]\ncontains = ['cfg(loom)']\n[check.typos]\nalways = true\n").unwrap();
+        assert!(config.strict() && !config.covers("src/a.rs") && !config.covers("Cargo.lock"));
+    }
+
+    #[test]
+    fn only_always_runs_only_the_always_checks_and_says_why() {
+        let plan = Config::parse(CONFIG).unwrap().only_always("only src/a.rs changed, outside job a's block");
+        assert!(plan.checks["typos"].run);
+        assert!(!plan.checks["rust"].run);
+        assert!(plan.checks.values().all(|c| c.why == "only src/a.rs changed, outside job a's block"), "{plan:?}");
     }
 }
