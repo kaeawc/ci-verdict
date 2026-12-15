@@ -12,6 +12,8 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
+- `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
+  in. The token goes through the environment, never an argument.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an

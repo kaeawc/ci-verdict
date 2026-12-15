@@ -159,6 +159,26 @@ If a log shows no failed test, or something may have failed that isn't listed (a
 report says so and adds a command for the whole job. If no test is listed, it shows what each
 step that reported an error said: its first errors, or its last lines. A log from `gh api --allow-escape-sequences repos/OWNER/REPO/actions/jobs/ID/logs` works too.
 
+`main --fetch <run-id>` gathers all of it itself, so nothing has to be collected first:
+
+```bash
+ci-verdict main --fetch 12345678901
+```
+
+It reads the run's failed jobs and their logs, the green pushes before its commit, and the merged pull requests with
+the authenticated `gh` command (`GH_TOKEN` is inherited from the environment and never passed as an argument), and
+clones the repository bare into a temporary folder, removed at the end, to judge the merges in. A log `gh` cannot
+read is skipped with a `::warning::` line naming its job, and the merged pull requests are only a help, as with
+`--prs`. The flags, each with the environment variable it defaults to, are `--repo` (`$GITHUB_REPOSITORY`), `--branch`
+(`$BRANCH`) and `--sha` (`$GITHUB_SHA`), all three required and named in the error when missing, `--workflow` (the file
+name of `$GITHUB_WORKFLOW_REF` before `@`, else `ci.yml`), and `--github-url` (`$GITHUB_SERVER_URL`, else
+`https://github.com`).
+
+There are two ways for `--fetch` to end without a report, both exit 0: when `$GITHUB_REF` is set and is not
+`refs/heads/<branch>`, it warns `::warning title=red-main::` and stops; and when no failed job has a readable log, or
+no green push to the branch is an ancestor of `--sha`, it warns and stops. Otherwise it prints the report to stdout
+and, when `$GITHUB_STEP_SUMMARY` is set, appends the same report there.
+
 In GitHub Actions, one step does all of this and adds the report to the run's summary. Put it last in a job that needs
 the others:
 
