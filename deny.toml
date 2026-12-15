@@ -7,6 +7,8 @@ yanked = "deny"
 [licenses]
 allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
 unused-allowed-license = "allow"
+# This crate is FSL-1.1-ALv2, which no dependency may be: allow it for this crate alone.
+exceptions = [{ allow = ["FSL-1.1-ALv2"], crate = "ci-verdict" }]
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
