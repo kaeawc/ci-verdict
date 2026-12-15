@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use ci_verdict::{Config, Plan, ReplaySettings, Settings};
 
@@ -135,6 +135,62 @@ enum Cmd {
         #[arg(long, default_value = "ci-verdict.toml")]
         config: PathBuf,
     },
+    /// Keep the one open "main is red" issue up to date: `report` posts what `explain` found, `close` closes it when
+    /// nothing watched is red any more.
+    ExplainIssue {
+        #[command(subcommand)]
+        command: ExplainIssueCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExplainIssueCmd {
+    /// Post the report of run `RUN_ID`, unless its workflow is not red any more, a newer run finished, or it was refused.
+    Report {
+        /// The id of the run the report is of.
+        run_id: String,
+        /// The report file, as `explain` prints it.
+        #[arg(long, value_name = "FILE")]
+        report: PathBuf,
+        /// How the explain-red job ended: `success`, or what it ended with.
+        #[arg(long, value_name = "RESULT")]
+        result: String,
+        /// The URL of the explain-red run, said when `--result` is not `success`.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        #[command(flatten)]
+        shared: ExplainIssueShared,
+    },
+    /// Close the issue when nothing watched is red on the branch any more, or say what still is.
+    Close {
+        /// The id of the run that passed: its workflow and URL are said in the comment.
+        run_id: String,
+        #[command(flatten)]
+        shared: ExplainIssueShared,
+    },
+}
+
+/// The flags `explain-issue report` and `close` share.
+#[derive(Args)]
+struct ExplainIssueShared {
+    /// OWNER/REPO. Defaults to `$GITHUB_REPOSITORY`.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The branch watched. Defaults to `$BRANCH`, else `main`.
+    #[arg(long)]
+    branch: Option<String>,
+    /// A workflow to watch for red on the branch, by the name it posts. Can be given more than once.
+    #[arg(long = "watch", value_name = "NAME", required = true)]
+    watch: Vec<String>,
+    /// The label of the one open issue.
+    #[arg(long, default_value = "main-red-explained")]
+    label: String,
+    /// The title of the issue when it is opened.
+    #[arg(long, default_value = "Main is red: what broke it")]
+    title: String,
+    /// The user whose comments count as the verdict already said.
+    #[arg(long, default_value = "github-actions[bot]")]
+    bot: String,
 }
 
 fn main() -> ExitCode {
@@ -255,6 +311,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Explain { run_id, repo, branch, github_url, work_tree, check_cmd, host, config } => {
             explain_cmd(ExplainFlags { run_id, repo, branch, github_url, work_tree, check_cmd, host, config })
         }
+        Cmd::ExplainIssue { command } => explain_issue_cmd(command),
     }
 }
 
@@ -508,6 +565,188 @@ fn explain_cmd(flags: ExplainFlags) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::from(2))
         }
     }
+}
+
+/// What `explain-issue` is asked for, after the flags have been judged.
+struct ExplainIssueArgs {
+    repo: String,
+    branch: String,
+    watch: Vec<String>,
+    label: String,
+    title: String,
+    bot: String,
+}
+
+/// Judge the flags of `explain-issue` (exit 2 on stderr when they cannot be judged).
+fn explain_issue_args(shared: ExplainIssueShared, run_id: &str) -> anyhow::Result<(u64, ExplainIssueArgs)> {
+    let run: u64 = run_id.parse().with_context(|| format!("explain-issue {}: not a run id", escaped(run_id)))?;
+    ensure!(run > 0, "explain-issue {}: not a run id", escaped(run_id));
+    let Some(repo) = flag_or_env(shared.repo, "GITHUB_REPOSITORY") else {
+        anyhow::bail!("explain-issue: missing --repo ($GITHUB_REPOSITORY): give the flag or set the environment variable");
+    };
+    ensure!(
+        !shared.watch.is_empty() && shared.watch.iter().all(|name| !name.is_empty()),
+        "explain-issue: missing --watch NAME: give at least one workflow to watch"
+    );
+    let ExplainIssueShared { branch, watch, label, title, bot, .. } = shared;
+    let branch = flag_or_env(branch, "BRANCH").unwrap_or_else(|| "main".to_owned());
+    Ok((run, ExplainIssueArgs { repo, branch, watch, label, title, bot }))
+}
+
+fn explain_issue_cmd(command: ExplainIssueCmd) -> anyhow::Result<ExitCode> {
+    match command {
+        ExplainIssueCmd::Report { run_id, report, result, url, shared } => {
+            let (run, args) = explain_issue_args(shared, &run_id)?;
+            explain_issue_report(run, &args, &report, &result, url.as_deref())
+        }
+        ExplainIssueCmd::Close { run_id, shared } => {
+            let (run, args) = explain_issue_args(shared, &run_id)?;
+            explain_issue_close(run, &args)
+        }
+    }
+}
+
+/// The finished push and scheduled runs of a workflow on the branch, one list per event.
+fn finished_runs(repo: &str, workflow: u64, branch: &str) -> anyhow::Result<Vec<Vec<explain::LatestRun>>> {
+    ["push", "schedule"]
+        .iter()
+        .map(|event| {
+            let runs = fetch::workflow_runs(repo, workflow, branch, event)?;
+            Ok(runs
+                .into_iter()
+                .map(|run| explain::LatestRun { created_at: run.created_at, conclusion: run.conclusion, id: run.id })
+                .collect())
+        })
+        .collect()
+}
+
+/// The watched workflows red on the branch now, sorted, as the script's `red_now`. A watched
+/// name with no workflow, or no picked run, is not red, as the script's `none` was not.
+fn red_now(args: &ExplainIssueArgs) -> anyhow::Result<Vec<String>> {
+    let workflows = fetch::workflows(&args.repo)?;
+    let mut red = Vec::new();
+    for name in &args.watch {
+        let Some(workflow) = workflows.iter().find(|workflow| &workflow.name == name) else {
+            continue;
+        };
+        let events = finished_runs(&args.repo, workflow.id, &args.branch)?;
+        let picked = explain::pick_latest(&events, |run| run.conclusion != "cancelled" && run.conclusion != "skipped");
+        if let Some(picked) = picked
+            && picked.conclusion != "success"
+            && picked.conclusion != "neutral"
+        {
+            red.push(name.clone());
+        }
+    }
+    red.sort();
+    red.dedup();
+    Ok(red)
+}
+
+/// Closes every open labeled issue but the oldest, and answers with the oldest.
+fn dedupe_issue(args: &ExplainIssueArgs) -> anyhow::Result<u64> {
+    let open = fetch::open_issues(&args.repo, &args.label)?;
+    let Some(&keep) = open.first() else {
+        anyhow::bail!("gh: no open issue labeled {} in {}", args.label, args.repo);
+    };
+    for &number in &open[1..] {
+        fetch::close_issue(&args.repo, number, &format!("Opened at the same time as #{keep}, which goes on."))?;
+    }
+    Ok(keep)
+}
+
+/// `explain-issue report`: an unreadable or empty report is an error before anything is read.
+fn explain_issue_report(
+    run: u64,
+    args: &ExplainIssueArgs,
+    report_file: &Path,
+    result: &str,
+    url: Option<&str>,
+) -> anyhow::Result<ExitCode> {
+    let text = std::fs::read_to_string(report_file).with_context(|| format!("read {}", report_file.display()))?;
+    ensure!(!text.is_empty(), "{} is empty: no report", report_file.display());
+    if text.lines().any(|line| line.starts_with("**explain-red failed**: refused")) {
+        println!("explain-red refused run {run}: no issue.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let raw = fetch::run(&args.repo, run).with_context(|| format!("can't read run {run} of {}", args.repo))?;
+    let red = red_now(args)?;
+    if !red.iter().any(|name| name == &raw.name) {
+        let red = if red.is_empty() { "none".to_owned() } else { red.join(",") };
+        println!("{} is not red on main now (red: {red}): no issue.", raw.name);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let events = finished_runs(&args.repo, raw.workflow_id, &args.branch)?;
+    let newest = explain::pick_latest(&events, |run| run.conclusion == "failure");
+    if let Some(newest) = newest
+        && newest.id != run
+        && newest.created_at > raw.created_at
+    {
+        println!("A newer run of {} on main finished ({}): run {run}'s report is stale, no issue.", raw.name, newest.id);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let sanitized = explain::sanitized_report(&text, result, url);
+    let body = format!("{sanitized}\n{}\n", explain::red_line(&red.join(",")));
+    let verdict = explain::verdict_marker(&sanitized).unwrap_or_default();
+    let number = if let Some(number) = fetch::open_issues(&args.repo, &args.label)?.first().copied() {
+        number
+    } else {
+        fetch::create_label(&args.repo, &args.label);
+        let mine = fetch::create_issue(&args.repo, &args.title, &args.label, &body)?;
+        let keep = dedupe_issue(args)?;
+        if keep == mine {
+            println!("Opened #{mine}.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        keep
+    };
+    let prev = fetch::issue_body(&args.repo, number)?;
+    fetch::edit_issue_body(&args.repo, number, &body)?;
+    let bot_comments = fetch::bot_comment_bodies(&args.repo, number, &args.bot)?;
+    if explain::said_contains(&prev, &bot_comments, &verdict) {
+        println!("Updated #{number}; its verdict is already there.");
+    } else {
+        fetch::comment_issue(&args.repo, number, &sanitized)?;
+        println!("Updated #{number} and commented.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `explain-issue close`, in the script's order: no issue is decided before the run is read.
+fn explain_issue_close(run: u64, args: &ExplainIssueArgs) -> anyhow::Result<ExitCode> {
+    let open = fetch::open_issues(&args.repo, &args.label)?;
+    if open.is_empty() {
+        println!("No open issue.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let raw = fetch::run(&args.repo, run).with_context(|| format!("can't read run {run} of {}", args.repo))?;
+    let red = red_now(args)?;
+    if red.is_empty() {
+        for &number in &open {
+            fetch::close_issue(&args.repo, number, &format!("{} passed on main ({}): main is green.", raw.name, raw.html_url))?;
+            println!("Closed #{number}.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let red = red.join(",");
+    let number = open[0];
+    let prev = fetch::issue_body(&args.repo, number)?;
+    let line = explain::red_line(&red);
+    if prev.lines().any(|prev| prev == line) {
+        println!("#{number} already says: {red}.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut body = String::new();
+    for prev in prev.lines().filter(|prev| !prev.starts_with("Red on main now: ")) {
+        body.push_str(prev);
+        body.push('\n');
+    }
+    body.push_str(&line);
+    body.push('\n');
+    fetch::edit_issue_body(&args.repo, number, &body)?;
+    fetch::comment_issue_text(&args.repo, number, &format!("{} passed on main ({}). Still red: {red}.", raw.name, raw.html_url))?;
+    println!("Updated #{number}: still red: {red}.");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The report for run `run`, appended to `report` as it goes, and its verdict. An error is a

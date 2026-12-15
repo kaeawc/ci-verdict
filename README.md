@@ -282,6 +282,34 @@ ignore = ['EVENT', 'RELEASE'] # job-level env: keys the rerun may leave out
 An entry with an empty or repeated `job` is a malformed config. `--config` defaults to `ci-verdict.toml`; a missing file
 means an empty table, so every job is inferred. `plan` ignores the table.
 
+`explain-issue` keeps the one open issue that says main is red up to date. It is the write half of `explain`, run
+explicitly by the caller, through the authenticated `gh` (the token is inherited from the environment and never
+passed as an argument):
+
+```bash
+ci-verdict explain-issue report 12345678901 --report report.md --result success --watch CI --watch Hosts
+ci-verdict explain-issue close 12345678901 --watch CI --watch Hosts
+```
+
+`report` makes the report the issue's body: at most 60,000 bytes, cut on a character boundary (the script this replaces
+cut bytes, and could split one), with every `@` followed by a zero-width space so no mention reaches anyone, and a
+line saying how the explain-red job ended when `--result` is not `success`. It posts nothing, and says why, when the
+report says the run was refused, when the run's workflow is not red on the branch any more, or when a newer failed run
+of it has finished. Which workflows are red is read from GitHub every time, never from the issue: for each `--watch`
+name (repeatable, and required — the caller names the workflows), the newest finished push or scheduled run on the
+branch, cancelled and skipped runs not counting. A verdict the bot has not already said — in the body, or in its own
+comments — also posts the report as a comment; the same verdict again only updates the body. The oldest open labeled
+issue wins; if two jobs open one at the same moment, the older goes on with the report and the newer is closed.
+
+`close` closes every open labeled issue, saying the run's workflow passed, when nothing watched is red. While
+something still is, it updates the oldest issue's red line and comments once, and says it already does on the next run.
+
+The shared flags are `--repo` (default `$GITHUB_REPOSITORY`, required), `--branch` (default `$BRANCH`, else `main`),
+`--watch NAME`, `--label` (default `main-red-explained`), `--title` (default `Main is red: what broke it`) and `--bot`
+(default `github-actions[bot]`). `report` also takes `--result` and an optional `--url`. A bad run id, a missing
+`--repo` or `--watch`, and an unreadable or empty report file are exit 2 on stderr; the outcomes above are exit 0,
+said on stdout.
+
 ## As a library
 
 The same decisions without git, files or a process to start:
@@ -300,7 +328,7 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 | --- | --- |
 | 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`) |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, or an unreadable or empty report. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 
