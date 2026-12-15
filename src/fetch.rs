@@ -1,0 +1,211 @@
+//! What GitHub knows about a red run: its failed jobs and their logs, the green pushes before it, the merged pull
+//! requests, and a clone with the history. It reads them with the authenticated `gh` command, which holds the token: no
+//! HTTP, and the token never on a command line. No report: `src/red.rs` has that.
+//!
+//! Every function answers with what it read, or an error that names what it asked for. Only a log can be gone without
+//! stopping the report, so that is `Option` and the caller says what it left out.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, ensure};
+
+use crate::prs::Pr;
+
+/// A job of the run.
+pub(crate) struct Job {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+}
+
+/// What `gh` printed, or an error that names what it asked for.
+fn gh(args: &[&str], asked: &str) -> anyhow::Result<String> {
+    let out = Command::new("gh").args(args).output().with_context(|| format!("start gh to read {asked}"))?;
+    ensure!(out.status.success(), "gh can't read {asked}: {}", said(&out.stderr));
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first line of what a command said, cut short: a whole log would hide the message.
+fn said(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text.trim().lines().next().unwrap_or_default();
+    let short: String = first.chars().take(300).collect();
+    if short.len() < first.len() { format!("{short}…") } else { short }
+}
+
+/// The jobs that failed, were cancelled, or ran out of time. The job that runs this has no conclusion yet.
+pub(crate) fn failed_jobs(repo: &str, run: u64) -> anyhow::Result<Vec<Job>> {
+    const FAILED: &str =
+        r#".jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") | "\(.id) \(.name)""#;
+    let url = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
+    let asked = format!("the failed jobs of run {run} in {repo}");
+    let text = gh(&["api", "--paginate", &url, "--jq", FAILED], &asked)?;
+    let mut jobs = Vec::new();
+    // A name can hold a space, and an answer that isn't `ID NAME` is one we can't read.
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (id, name) = line.split_once(' ').with_context(|| format!("gh: `{}` is not a job of run {run}", crate::escaped(line)))?;
+        let id = id.parse().with_context(|| format!("gh: `{}` is not a job id", crate::escaped(id)))?;
+        jobs.push(Job { id, name: name.to_owned() });
+    }
+    Ok(jobs)
+}
+
+/// The log of a job, or `None` when `gh` can't read it: one log that is gone is no reason to lose the report.
+pub(crate) fn log(repo: &str, job: u64) -> anyhow::Result<Option<String>> {
+    let url = format!("repos/{repo}/actions/jobs/{job}/logs");
+    // An older `gh` has no `--allow-escape-sequences`, and needs none.
+    for args in [&["api", "--allow-escape-sequences", url.as_str()][..], &["api", url.as_str()][..]] {
+        let out = Command::new("gh").args(args).output().with_context(|| format!("start gh to read the log of job {job}"))?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// The pushes to `branch` that `workflow` ran green, newest first.
+pub(crate) fn green_pushes(repo: &str, workflow: &str, branch: &str) -> anyhow::Result<Vec<String>> {
+    let url = format!("repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&event=push&status=success&per_page=100");
+    let asked = format!("the green pushes of {workflow} to {branch} in {repo}");
+    let text = gh(&["api", "--paginate", &url, "--jq", ".workflow_runs[].head_sha"], &asked)?;
+    Ok(text.lines().map(str::trim).filter(|sha| !sha.is_empty()).map(str::to_owned).collect())
+}
+
+/// The merged pull requests into `branch`, as `gh pr list --json number,mergeCommit,statusCheckRollup` describes them.
+pub(crate) fn merged_prs(repo: &str, branch: &str) -> anyhow::Result<Vec<Pr>> {
+    const FIELDS: &str = "number,mergeCommit,statusCheckRollup";
+    let asked = format!("the merged pull requests into {branch} in {repo}");
+    let args = ["pr", "list", "--repo", repo, "--state", "merged", "--base", branch, "--limit", "60", "--json", FIELDS];
+    let text = gh(&args, &asked)?;
+    serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh pr list` prints"))
+}
+
+/// A bare clone of the repository in a folder of its own, removed when this is dropped.
+pub(crate) struct Clone {
+    dir: PathBuf,
+}
+
+impl Clone {
+    /// Clones `repo` from `url`. The token goes through the environment: an argument could be read by any process.
+    pub(crate) fn new(repo: &str, url: &str) -> anyhow::Result<Self> {
+        let clone = Self { dir: temporary()? };
+        let (from, to) = (format!("{}/{repo}", url.trim_end_matches('/')), clone.repo());
+        let mut command = Command::new("git");
+        command.args(["clone", "--quiet", "--bare"]).arg(&from).arg(&to).env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(key) = extra_header_key(url)
+            && let Some(token) = std::env::var("GH_TOKEN").ok().filter(|token| !token.is_empty())
+        {
+            command.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", key).env("GIT_CONFIG_VALUE_0", extra_header(&token));
+        }
+        let out = command.output().context("start git clone")?;
+        ensure!(out.status.success(), "git clone {from}: {}", said(&out.stderr));
+        Ok(clone)
+    }
+
+    /// The clone itself, a bare repository.
+    pub(crate) fn repo(&self) -> PathBuf {
+        self.dir.join("repo")
+    }
+}
+
+impl Drop for Clone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A folder that nothing else has: `$TMPDIR`, or the platform's.
+fn temporary() -> anyhow::Result<PathBuf> {
+    let root = ["TMPDIR", "TEMP", "TMP"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+    for attempt in 0..100 {
+        let dir = root.join(format!("ci-verdict-{}-{nanos}-{attempt}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("make {}", dir.display())),
+        }
+    }
+    anyhow::bail!("no free name for a clone in {}", root.display())
+}
+
+/// git's config for the host of `url`, which is where the token goes. `None` for a scheme that takes no token.
+fn extra_header_key(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "https" | "http") {
+        return None;
+    }
+    let host = rest.split('/').next().filter(|host| !host.is_empty())?;
+    Some(format!("http.{scheme}://{host}/.extraheader"))
+}
+
+/// The `http.*.extraheader` git takes, for reading a private repository.
+fn extra_header(token: &str) -> String {
+    format!("AUTHORIZATION: basic {}", base64(format!("x-access-token:{token}").as_bytes()))
+}
+
+/// Base64 as git's header takes it, without a dependency for the one line that needs it.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0_u32, |n, (i, byte)| n | (u32::from(*byte) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 0x3f]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_what_git_takes() {
+        for (text, want) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj"), ("abcd", "YWJjZA==")] {
+            assert_eq!(base64(text.as_bytes()), want, "{text}");
+        }
+        assert_eq!(extra_header("abc"), "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46YWJj");
+        assert_eq!(extra_header(""), "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46");
+    }
+
+    #[test]
+    fn the_token_goes_to_the_host_of_the_url() {
+        assert_eq!(extra_header_key("https://github.com").as_deref(), Some("http.https://github.com/.extraheader"));
+        assert_eq!(extra_header_key("http://git.example:8080/").as_deref(), Some("http.http://git.example:8080/.extraheader"));
+        // A clone from a folder has no token to send.
+        assert_eq!(extra_header_key("file:///tmp/x"), None);
+        assert_eq!(extra_header_key("git@github.com:o/r"), None);
+        assert_eq!(extra_header_key("https://"), None);
+    }
+
+    #[test]
+    fn a_folder_nothing_else_has_is_made_and_removed() {
+        let clone = Clone { dir: temporary().expect("a folder") };
+        let (dir, repo) = (clone.dir.clone(), clone.repo());
+        assert!(dir.is_dir(), "{}", dir.display());
+        assert_eq!(repo.file_name().and_then(|name| name.to_str()), Some("repo"));
+        drop(clone);
+        assert!(!dir.exists(), "{}", dir.display());
+        // Two at once are not the same folder.
+        let (a, b) = (temporary().expect("a folder"), temporary().expect("a folder"));
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
+    }
+
+    #[test]
+    fn a_message_is_one_short_line() {
+        assert_eq!(said(b"fatal: not a repository\nsecond line\n"), "fatal: not a repository");
+        assert_eq!(said(b"  \n\n"), "");
+        assert_eq!(said("x".repeat(400).as_bytes()).chars().count(), 301);
+    }
+}

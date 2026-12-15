@@ -1260,6 +1260,266 @@ fn a_workspace_below_the_top_works_in_a_hook() {
     assert!(code == Some(2) && err.contains("rust/.cargo/config.toml: git has it"), "{err}");
 }
 
+/// A `gh` that answers from fixture files, and the bare repository it reports on.
+#[cfg(unix)]
+struct FetchWorld {
+    root: PathBuf,
+    ids: Vec<String>,
+    server: PathBuf,
+    bin: PathBuf,
+    fake: PathBuf,
+}
+
+/// Five commits in a work tree, bare-cloned under `server/o/r`, and a fake `gh` first on `PATH` that
+/// dispatches on its arguments: the jobs listing (split over `job_pages`, the later pages only with
+/// `--paginate`), the green pushes, one log file per job id in `logs` (a job without one fails both ways), a
+/// `prs-fail` marker that makes `pr list` fail, and every call recorded in `calls`.
+#[cfg(unix)]
+fn fetch_world(name: &str, job_pages: &[&str], greens: &str, prs_fail: bool, logs: &[(&str, &str)]) -> FetchWorld {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, ids) = history(name);
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let server = tmp.join(format!("{name}_server"));
+    let _ = std::fs::remove_dir_all(&server);
+    std::fs::create_dir_all(server.join("o")).expect("mkdir");
+    git(&root, &["clone", "-q", "--bare", ".", server.join("o/r").to_str().expect("path")]);
+    let fake = tmp.join(format!("{name}_fake"));
+    let _ = std::fs::remove_dir_all(&fake);
+    let bin = fake.join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::create_dir_all(fake.join("tmp")).expect("mkdir");
+    std::fs::write(fake.join("jobs1"), job_pages.first().copied().unwrap_or_default()).expect("write");
+    std::fs::write(fake.join("jobs2"), job_pages.get(1).copied().unwrap_or_default()).expect("write");
+    std::fs::write(fake.join("greens"), greens).expect("write");
+    std::fs::write(fake.join("prs.json"), "[]\n").expect("write");
+    if prs_fail {
+        std::fs::write(fake.join("prs-fail"), "").expect("write");
+    }
+    for (id, text) in logs {
+        std::fs::write(fake.join(format!("log-{id}")), text).expect("write");
+    }
+    let mut script = format!("#!/bin/sh\ndir='{}'\necho \"$*\" >> \"$dir/calls\"\n", fake.display());
+    script += r#"paginate=0
+for a in "$@"; do [ "$a" = "--paginate" ] && paginate=1; done
+case "$*" in
+*"pr list"*)
+  if [ -e "$dir/prs-fail" ]; then echo "fake gh: no pull requests" >&2; exit 1; fi
+  cat "$dir/prs.json" ;;
+*"/actions/runs/"*"/jobs"*)
+  if [ "$paginate" = 1 ]; then cat "$dir/jobs1" "$dir/jobs2"; else cat "$dir/jobs1"; fi ;;
+*"/actions/workflows/"*"/runs"*) cat "$dir/greens" ;;
+*"/actions/jobs/"*"/logs"*)
+  id=""
+  for a in "$@"; do
+    case "$a" in
+    *"/actions/jobs/"*"/logs") rest=${a#*/actions/jobs/}; id=${rest%%/*} ;;
+    esac
+  done
+  if [ -n "$id" ] && [ -f "$dir/log-$id" ]; then cat "$dir/log-$id"; else echo "fake gh: no log of job $id" >&2; exit 1; fi ;;
+*) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#;
+    std::fs::write(bin.join("gh"), &script).expect("write");
+    std::fs::set_permissions(bin.join("gh"), PermissionsExt::from_mode(0o755)).expect("chmod");
+    FetchWorld { root, ids, server, bin, fake }
+}
+
+/// Merged pull requests for every merge after the first commit, green on each of `jobs` since 2020.
+#[cfg(unix)]
+fn merged_prs_json(ids: &[String], jobs: &[&str]) -> String {
+    let checks = jobs
+        .iter()
+        .map(|job| format!(r#"{{"name":"{job}","conclusion":"SUCCESS","startedAt":"2020-01-01T00:00:00Z","workflowName":"CI"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let entries = ids
+        .iter()
+        .skip(1)
+        .enumerate()
+        .map(|(i, sha)| format!(r#"{{"number":{},"mergeCommit":{{"oid":"{sha}"}},"statusCheckRollup":[{checks}]}}"#, i + 2))
+        .collect::<Vec<_>>();
+    format!("[{}]", entries.join(","))
+}
+
+/// `ci-verdict` with the fake `gh` first on `PATH`, no GitHub environment but `envs`, and `TMPDIR` in the
+/// fixture, where the clone is made and removed.
+#[cfg(unix)]
+fn fetch_run(world: &FetchWorld, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(args).current_dir(&world.root).env_remove("GITHUB_OUTPUT");
+    for name in [
+        "GITHUB_REF",
+        "GITHUB_REPOSITORY",
+        "GITHUB_SHA",
+        "GITHUB_WORKFLOW_REF",
+        "GITHUB_SERVER_URL",
+        "GITHUB_STEP_SUMMARY",
+        "BRANCH",
+        "GH_TOKEN",
+    ] {
+        command.env_remove(name);
+    }
+    let path = std::env::join_paths([world.bin.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))))
+        .expect("join");
+    command.env("PATH", path).env("TMPDIR", world.fake.join("tmp"));
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let out = command.output().expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_gathers_its_inputs_and_gives_the_same_report() {
+    let world = fetch_world("fetch_happy", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    let prs = merged_prs_json(&world.ids, &["rust"]);
+    std::fs::write(world.fake.join("prs.json"), &prs).expect("write");
+    std::fs::write(world.root.join("rust.log"), RED_LOG).expect("write");
+    std::fs::write(world.root.join("prs.json"), &prs).expect("write");
+    let (code, want, err) = ci_verdict_err(&world.root, &["main", "--base", &world.ids[0], "--log", "rust=rust.log", "--prs", "prs.json"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{want}");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, want);
+    assert!(out.contains(&format!("gh workflow run ci.yml -f job=rust -f ref={}", world.ids[2])), "{out}");
+    assert!(std::fs::read_dir(world.fake.join("tmp")).expect("read").next().is_none(), "the clone is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_reads_every_page_of_the_jobs() {
+    let world = fetch_world("fetch_pages", &["111 rust\n", "222 policy\n"], "", false, &[("111", RED_LOG), ("222", "error: boom\n")]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    std::fs::write(world.fake.join("prs.json"), merged_prs_json(&world.ids, &["rust", "policy"])).expect("write");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(
+        out.contains("### rust") && out.contains("-f job=rust") && out.contains("### policy") && out.contains("-f job=policy"),
+        "{out}"
+    );
+    let calls = std::fs::read_to_string(world.fake.join("calls")).expect("read");
+    assert!(calls.contains("--paginate") && calls.contains("actions/runs/123/jobs"), "{calls}");
+    assert_eq!(calls.matches("actions/jobs/111/logs").count(), 1, "{calls}");
+    assert_eq!(calls.matches("actions/jobs/222/logs").count(), 1, "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_still_reports_when_a_log_is_missing() {
+    let world = fetch_world("fetch_missing_log", &["111 rust\n222 policy\n"], "", false, &[("111", RED_LOG)]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    std::fs::write(world.fake.join("prs.json"), merged_prs_json(&world.ids, &["rust"])).expect("write");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains("::warning::no log of policy"), "{out}");
+    assert!(out.contains("### rust") && out.contains("-f job=rust"), "{out}");
+    assert!(!out.contains("-f job=policy"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_warns_and_stops_without_a_green_push() {
+    let world = fetch_world("fetch_no_green", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    // The run's own commit, and one the clone does not have: neither can be compared with.
+    std::fs::write(world.fake.join("greens"), format!("{}\n{}\n", world.ids[4], "f".repeat(40))).expect("write");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "::warning::no green push to main to compare with\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_appends_its_report_to_the_step_summary() {
+    let world = fetch_world("fetch_summary", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    std::fs::write(world.fake.join("prs.json"), merged_prs_json(&world.ids, &["rust"])).expect("write");
+    let summary = world.root.join("summary.md");
+    std::fs::write(&summary, "earlier\n").expect("write");
+    let url = format!("file://{}", world.server.display());
+    let sha = world.ids[4].clone();
+    let summary = summary.to_str().expect("path").to_owned();
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123"],
+        &[
+            ("GITHUB_REPOSITORY", "o/r"),
+            ("BRANCH", "main"),
+            ("GITHUB_SHA", &sha),
+            ("GITHUB_SERVER_URL", &url),
+            ("GITHUB_WORKFLOW_REF", "o/r/.github/workflows/custom.yml@refs/heads/main"),
+            ("GITHUB_STEP_SUMMARY", &summary),
+        ],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains("gh workflow run custom.yml -f job=rust"), "{out}");
+    assert_eq!(std::fs::read_to_string(&summary).expect("read"), format!("earlier\n{out}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_warns_on_another_branch() {
+    let world = fetch_world("fetch_other_branch", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[("GITHUB_REF", "refs/pull/1/merge")],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "::warning title=red-main::this is refs/pull/1/merge and not main, so there is no report\n");
+    assert!(!world.fake.join("calls").exists(), "gh is not asked on another branch");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_refuses_what_it_cannot_name() {
+    let world = fetch_world("fetch_missing", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    let sha = world.ids[4].clone();
+    for (args, want) in [
+        (vec!["main", "--fetch", "123"], "--repo ($GITHUB_REPOSITORY), --branch ($BRANCH), --sha ($GITHUB_SHA)"),
+        (vec!["main", "--fetch", "123", "--branch", "main", "--sha", &sha], "--repo ($GITHUB_REPOSITORY)"),
+        (vec!["main", "--fetch", "123", "--repo", "o/r", "--sha", &sha], "--branch ($BRANCH)"),
+        (vec!["main", "--fetch", "123", "--repo", "o/r", "--branch", "main"], "--sha ($GITHUB_SHA)"),
+        (vec!["main", "--fetch", "abc", "--repo", "o/r", "--branch", "main", "--sha", &sha], "not a run id"),
+        (vec!["main", "--fetch", "12x", "--repo", "o/r", "--branch", "main", "--sha", &sha], "not a run id"),
+    ] {
+        let (code, out, err) = fetch_run(&world, &args, &[]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    for args in [
+        vec!["main", "--fetch", "123", "--base", &sha],
+        vec!["main", "--fetch", "123", "--head", &sha],
+        vec!["main", "--fetch", "123", "--log", "rust=x"],
+        vec!["main", "--fetch", "123", "--prs", "prs.json"],
+    ] {
+        let (code, out, _) = fetch_run(&world, &args, &[]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn cargo_settings_can_be_behind_a_link() {

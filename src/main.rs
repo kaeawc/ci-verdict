@@ -1,6 +1,7 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
 mod crates;
+mod fetch;
 mod prs;
 mod red;
 
@@ -60,20 +61,36 @@ enum Cmd {
     },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
+        /// Gather the inputs of this run of main itself, with `gh` and a clone, instead of `--base` and `--log`.
+        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["base", "head", "logs", "prs"])]
+        fetch: Option<String>,
         /// The last commit that was green.
+        #[arg(long, required_unless_present = "fetch")]
+        base: Option<String>,
         #[arg(long)]
-        base: String,
-        #[arg(long, default_value = "HEAD")]
-        head: String,
-        #[arg(long, default_value = "ci.yml")]
-        workflow: String,
+        head: Option<String>,
+        #[arg(long)]
+        workflow: Option<String>,
         /// The log of one failed job, as JOB=FILE. JOB is the workflow's `job` input.
-        #[arg(long = "log", value_name = "JOB=FILE", required = true)]
+        #[arg(long = "log", value_name = "JOB=FILE", required_unless_present = "fetch")]
         logs: Vec<String>,
         /// What `gh pr list --state merged --json number,mergeCommit,statusCheckRollup` printed, in a file: says how each
         /// merge passed on its pull request.
         #[arg(long, value_name = "FILE")]
         prs: Option<PathBuf>,
+        /// OWNER/REPO. With `--fetch`; defaults to `$GITHUB_REPOSITORY`.
+        #[arg(long, requires = "fetch")]
+        repo: Option<String>,
+        /// The branch. With `--fetch`; defaults to `$BRANCH`.
+        #[arg(long, requires = "fetch")]
+        branch: Option<String>,
+        /// The commit the run is for. With `--fetch`; defaults to `$GITHUB_SHA`.
+        #[arg(long, requires = "fetch")]
+        sha: Option<String>,
+        /// Where the repository is, for the clone. With `--fetch`; defaults to `$GITHUB_SERVER_URL`, else
+        /// `https://github.com`.
+        #[arg(long = "github-url", requires = "fetch")]
+        github_url: Option<String>,
     },
 }
 
@@ -155,33 +172,159 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             print!("{}", verdict.summary);
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
-        Cmd::Main { base, head, workflow, logs, prs } => {
+        Cmd::Main { fetch, base, head, workflow, logs, prs, repo, branch, sha, github_url } => {
+            if let Some(run) = fetch {
+                return fetch_main(&run, repo, branch, sha, workflow, github_url);
+            }
             let logs = logs.iter().map(|arg| read_log(arg)).collect::<anyhow::Result<Vec<_>>>()?;
-            let (base, head) = (commit(&base)?, commit(&head)?);
-            ensure!(is_ancestor(&base, &head)?, "{base} is not an ancestor of {head}");
-            let mut merges = merges(&base, &head)?;
-            let failed =
-                logs.iter().flat_map(|log| red::failed_functions(&log.text)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-            // Only a help: the report stands without it.
-            let changes = changed_functions(&base, &head, &failed).unwrap_or_else(|e| {
-                eprintln!("ci-verdict: can't tell which merge added a failed test: {e:#}");
-                red::Changes::new()
-            });
-            for merge in &mut merges {
-                let names = red::added(&changes, &failed, &merge.sha);
-                if !names.is_empty() {
-                    let what = if names.len() == 1 { "the name of a failed test" } else { "the names of failed tests" };
-                    merge.notes.push(format!("adds {}, {what}", red::functions(&names)));
-                }
-            }
-            if let Some(file) = prs {
-                let prs: Vec<prs::Pr> = read_json(&file)?;
-                how_they_passed(&prs, &mut merges, &head, &logs, &changes).with_context(|| format!("{}", file.display()))?;
-            }
-            print!("{}", red::report(&workflow, &base, &merges, &logs)?);
+            let prs_data: Option<Vec<prs::Pr>> = match &prs {
+                Some(file) => Some(read_json(file).with_context(|| format!("{}", file.display()))?),
+                None => None,
+            };
+            let report = main_report(
+                Path::new("."),
+                workflow.as_deref().unwrap_or("ci.yml"),
+                base.as_deref().unwrap_or_default(),
+                head.as_deref().unwrap_or("HEAD"),
+                &logs,
+                prs_data.as_deref(),
+            )?;
+            print!("{report}");
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// The report for `logs` over the merges after `base` up to `head` in `dir`, as Markdown.
+fn main_report(dir: &Path, workflow: &str, base: &str, head: &str, logs: &[red::Log], prs: Option<&[prs::Pr]>) -> anyhow::Result<String> {
+    let (base, head) = (commit(dir, base)?, commit(dir, head)?);
+    ensure!(is_ancestor(dir, &base, &head)?, "{base} is not an ancestor of {head}");
+    let mut merges = merges(dir, &base, &head)?;
+    let failed = logs.iter().flat_map(|log| red::failed_functions(&log.text)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    // Only a help: the report stands without it.
+    let changes = changed_functions(dir, &base, &head, &failed).unwrap_or_else(|e| {
+        eprintln!("ci-verdict: can't tell which merge added a failed test: {e:#}");
+        red::Changes::new()
+    });
+    for merge in &mut merges {
+        let names = red::added(&changes, &failed, &merge.sha);
+        if !names.is_empty() {
+            let what = if names.len() == 1 { "the name of a failed test" } else { "the names of failed tests" };
+            merge.notes.push(format!("adds {}, {what}", red::functions(&names)));
+        }
+    }
+    if let Some(prs) = prs {
+        how_they_passed(dir, prs, &mut merges, &head, logs, &changes)?;
+    }
+    red::report(workflow, &base, &merges, logs)
+}
+
+/// A flag's value, or the environment variable's when the flag has none. Empty counts as missing.
+fn flag_or_env(flag: Option<String>, env: &str) -> Option<String> {
+    flag.filter(|value| !value.is_empty()).or_else(|| std::env::var(env).ok().filter(|value| !value.is_empty()))
+}
+
+/// `main --fetch RUN_ID`: gather what the report needs from GitHub and a clone, and print it.
+fn fetch_main(
+    run_id: &str,
+    repo: Option<String>,
+    branch: Option<String>,
+    sha: Option<String>,
+    workflow: Option<String>,
+    github_url: Option<String>,
+) -> anyhow::Result<ExitCode> {
+    let run: u64 = run_id.parse().with_context(|| format!("--fetch {}: not a run id", escaped(run_id)))?;
+    ensure!(run > 0, "--fetch {}: not a run id", escaped(run_id));
+    let repo = flag_or_env(repo, "GITHUB_REPOSITORY");
+    let branch = flag_or_env(branch, "BRANCH");
+    let sha = flag_or_env(sha, "GITHUB_SHA");
+    let mut missing: Vec<&str> = Vec::new();
+    if repo.is_none() {
+        missing.push("--repo ($GITHUB_REPOSITORY)");
+    }
+    if branch.is_none() {
+        missing.push("--branch ($BRANCH)");
+    }
+    if sha.is_none() {
+        missing.push("--sha ($GITHUB_SHA)");
+    }
+    ensure!(missing.is_empty(), "--fetch: missing {}: give the flag or set the environment variable", missing.join(", "));
+    let (repo, branch, sha) = (repo.unwrap_or_default(), branch.unwrap_or_default(), sha.unwrap_or_default());
+    if let Some(git_ref) = std::env::var("GITHUB_REF").ok().filter(|value| !value.is_empty())
+        && git_ref != format!("refs/heads/{branch}")
+    {
+        println!("::warning title=red-main::this is {} and not {}, so there is no report", escaped(&git_ref), escaped(&branch));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let workflow = workflow
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("GITHUB_WORKFLOW_REF").ok().filter(|value| !value.is_empty()).map(|value| {
+                let file = value.split('@').next().unwrap_or_default();
+                file.rsplit('/').next().unwrap_or_default().to_owned()
+            })
+        })
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "ci.yml".to_owned());
+    let github_url = flag_or_env(github_url, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
+
+    let mut logs: Vec<red::Log> = Vec::new();
+    for job in fetch::failed_jobs(&repo, run)? {
+        match fetch::log(&repo, job.id)? {
+            Some(text) => logs.push(red::Log { job: job.name.clone(), file: format!("job {}", job.id), text }),
+            None => println!("::warning::no log of {}", escaped(&job.name)),
+        }
+    }
+    if logs.is_empty() {
+        println!("::warning::no failed job has a log");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let clone = fetch::Clone::new(&repo, &github_url)?;
+    let dir = clone.repo();
+    let mut base: Option<String> = None;
+    for green in fetch::green_pushes(&repo, &workflow, &branch)? {
+        // One that isn't in the clone, or isn't before this run, can't be the one to compare with.
+        if green != sha && matches!(is_ancestor(&dir, &green, &sha), Ok(true)) {
+            base = Some(green);
+            break;
+        }
+    }
+    let Some(base) = base else {
+        println!("::warning::no green push to {} to compare with", escaped(&branch));
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    // Only a help: without the pull requests the report stands, as the script runs it then too.
+    let prs_data: Option<Vec<prs::Pr>> = match fetch::merged_prs(&repo, &branch) {
+        Ok(prs) => Some(prs),
+        Err(e) => {
+            eprintln!("ci-verdict: can't read the merged pull requests, so the report won't say how the merges passed: {e:#}");
+            None
+        }
+    };
+    let report = match &prs_data {
+        Some(prs) => match main_report(&dir, &workflow, &base, &sha, &logs, Some(prs)) {
+            Ok(report) => report,
+            Err(e) => {
+                eprintln!("ci-verdict: can't use the merged pull requests ({e:#}), so the report is made without them");
+                main_report(&dir, &workflow, &base, &sha, &logs, None)?
+            }
+        },
+        None => main_report(&dir, &workflow, &base, &sha, &logs, None)?,
+    };
+
+    if let Some(file) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) {
+        let path = Path::new(&file);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .and_then(|mut out| out.write_all(report.as_bytes()))
+            .with_context(|| format!("append the report to {}", path.display()))?;
+    }
+    print!("{report}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The plan for one path.
@@ -455,18 +598,22 @@ fn read_log(arg: &str) -> anyhow::Result<red::Log> {
 }
 
 fn git(args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("git").args(args).output().context("start git")
+    git_in(Path::new("."), args)
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    Command::new("git").arg("-C").arg(dir).args(args).output().context("start git")
 }
 
 /// The full id of a commit.
-fn commit(rev: &str) -> anyhow::Result<String> {
-    let out = git(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])?;
+fn commit(dir: &Path, rev: &str) -> anyhow::Result<String> {
+    let out = git_in(dir, &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])?;
     ensure!(out.status.success(), "unknown commit {rev}");
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn is_ancestor(base: &str, head: &str) -> anyhow::Result<bool> {
-    let out = git(&["merge-base", "--is-ancestor", base, head])?;
+fn is_ancestor(dir: &Path, base: &str, head: &str) -> anyhow::Result<bool> {
+    let out = git_in(dir, &["merge-base", "--is-ancestor", base, head])?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -476,6 +623,7 @@ fn is_ancestor(base: &str, head: &str) -> anyhow::Result<bool> {
 
 /// Notes on each merge what the failed jobs did on its pull request.
 fn how_they_passed(
+    dir: &Path,
     prs: &[prs::Pr],
     merges: &mut [red::Commit],
     head: &str,
@@ -495,7 +643,7 @@ fn how_they_passed(
             }
         }
     }
-    let main = oldest.map(|time| landed(head, time)).transpose()?.unwrap_or_default();
+    let main = oldest.map(|time| landed(dir, head, time)).transpose()?.unwrap_or_default();
     let failed: Vec<Vec<String>> = logs.iter().map(|log| red::failed_functions(&log.text)).collect();
     let order: Vec<String> = merges.iter().map(|m| m.sha.clone()).collect();
     for (at, merge) in merges.iter_mut().enumerate() {
@@ -535,11 +683,13 @@ fn how_they_passed(
 }
 
 /// How the merges after `base` up to `head` changed the functions in `names`.
-fn changed_functions(base: &str, head: &str, names: &[String]) -> anyhow::Result<red::Changes> {
+fn changed_functions(dir: &Path, base: &str, head: &str, names: &[String]) -> anyhow::Result<red::Changes> {
     if names.is_empty() {
         return Ok(red::Changes::new());
     }
     let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
         .args(["log", "--first-parent", "--diff-merges=first-parent", "--no-show-signature", "--format=commit %H"])
         .args(["--unified=0", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-O/dev/null"])
         // Not the names: git refuses a pattern with a few thousand of them.
@@ -553,8 +703,10 @@ fn changed_functions(base: &str, head: &str, names: &[String]) -> anyhow::Result
 }
 
 /// The commits on main up to `head` that landed after `time`, newest first.
-fn landed(head: &str, time: &str) -> anyhow::Result<Vec<prs::Landed>> {
+fn landed(dir: &Path, head: &str, time: &str) -> anyhow::Result<Vec<prs::Landed>> {
     let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
         .args(["log", "--first-parent", "--no-show-signature", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", "--format=%H %cd"])
         .args([&format!("--after={time}"), "--end-of-options", head])
         .env("TZ", "UTC")
@@ -570,9 +722,11 @@ fn landed(head: &str, time: &str) -> anyhow::Result<Vec<prs::Landed>> {
 }
 
 /// The merges after `base` up to `head`, newest first.
-fn merges(base: &str, head: &str) -> anyhow::Result<Vec<red::Commit>> {
-    let out =
-        git(&["log", "--first-parent", "--no-show-signature", "-z", "--format=%H%x1f%s", "--end-of-options", &format!("{base}..{head}")])?;
+fn merges(dir: &Path, base: &str, head: &str) -> anyhow::Result<Vec<red::Commit>> {
+    let out = git_in(
+        dir,
+        &["log", "--first-parent", "--no-show-signature", "-z", "--format=%H%x1f%s", "--end-of-options", &format!("{base}..{head}")],
+    )?;
     ensure!(out.status.success(), "git log: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8_lossy(&out.stdout)
         .split_terminator('\0')
