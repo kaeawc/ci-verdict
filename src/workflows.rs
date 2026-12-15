@@ -133,6 +133,71 @@ pub(crate) fn jobs_touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
     }
 }
 
+/// What `explain` needs to judge one job of a workflow: why it cannot be rerun as written, if
+/// that is already clear from the job alone, and its job-level `env:` as written.
+pub(crate) struct JobInfo {
+    pub(crate) blocked: Option<String>,
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// Job `job` of the workflow `text` (`file` names it in refusals), or `None` when it has no such
+/// job. Anything that cannot be read as one workflow answering for one job is an error, as in
+/// [`problems`].
+pub(crate) fn job_info(file: &str, text: &str, job: &str) -> anyhow::Result<Option<JobInfo>> {
+    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
+    if docs.len() != 1 {
+        bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
+    }
+    let doc = &docs[0];
+    if doc.is_badvalue() {
+        bail!("{file}: can't be read as YAML: it is empty, or an alias to nothing");
+    }
+    let top = entries_of(file, doc, "the workflow")?;
+    let Some(all_jobs) = field(&top, "jobs").filter(|node| !is_null(node)) else {
+        return Ok(None);
+    };
+    let mut found: Option<&Yaml<'_>> = None;
+    for (id_node, one_job) in entries_of(file, all_jobs, "jobs")? {
+        if key_text(file, id_node, "a job id")? == job {
+            found = Some(one_job);
+            break;
+        }
+    }
+    let Some(one_job) = found else {
+        return Ok(None);
+    };
+    if is_null(one_job) {
+        bail!("{file}: job {job} has nothing under it, so it can't be read");
+    }
+    let fields = entries_of(file, one_job, &format!("job {job}"))?;
+    let blocked = if ["services", "container", "strategy"].iter().any(|key| field(&fields, key).is_some()) {
+        Some("it needs services, a container or a matrix".to_owned())
+    } else if contains_features(one_job) {
+        Some("it builds with features".to_owned())
+    } else {
+        None
+    };
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(node) = field(&fields, "env").filter(|node| !is_null(node)) {
+        for (key_node, value) in entries_of(file, node, &format!("job {job}'s env"))? {
+            let key = key_text(file, key_node, &format!("job {job}'s env"))?;
+            let value = scalar_text(file, value, &format!("job {job}'s env {key}"))?.unwrap_or_default();
+            env.push((key, value));
+        }
+    }
+    Ok(Some(JobInfo { blocked, env }))
+}
+
+/// Whether any scalar under `node` asks cargo for features, as the script's grep of the job did.
+fn contains_features(node: &Yaml<'_>) -> bool {
+    match plain(node) {
+        Yaml::Value(Scalar::String(s)) => s.as_ref().contains("--features") || s.as_ref().contains("--all-features"),
+        Yaml::Sequence(seq) => seq.iter().any(contains_features),
+        Yaml::Mapping(mapping) => mapping.iter().any(|(key, value)| contains_features(key) || contains_features(value)),
+        _ => false,
+    }
+}
+
 /// A workflow as it is compared between two versions: everything but its `jobs:` as one canonical
 /// text, each job's mapping as one, and what each job needs.
 struct Parsed {
@@ -863,5 +928,24 @@ jobs:
         ] {
             assert!(problems("w.yml", text, &["ci".to_owned()], &[]).is_err(), "read as fine: {text:?}");
         }
+    }
+
+    #[test]
+    fn a_jobs_env_and_what_blocks_it_are_read_from_the_job() {
+        let text = "on: push\nenv:\n  TOP: 1\njobs:\n  test:\n    runs-on: x\n    env:\n      PBT_SEED: \"42\"\n      RELEASE: ${{ steps.x.outputs.y }}\n      COUNT: 3\n    steps:\n      - run: cargo nextest run\n        env:\n          STEP_ONLY: x\n  svc:\n    runs-on: x\n    services:\n      pg:\n        image: pg\n  feat:\n    runs-on: x\n    steps:\n      - run: cargo test --all-features\n";
+        let job_found = job_info("w.yml", text, "test").unwrap().expect("the job");
+        assert_eq!(job_found.blocked, None);
+        assert_eq!(
+            job_found.env,
+            [("PBT_SEED".into(), "42".into()), ("RELEASE".into(), "${{ steps.x.outputs.y }}".into()), ("COUNT".into(), "3".into())],
+            "job-level only, as written"
+        );
+        assert_eq!(
+            job_info("w.yml", text, "svc").unwrap().expect("the job").blocked.as_deref(),
+            Some("it needs services, a container or a matrix")
+        );
+        assert_eq!(job_info("w.yml", text, "feat").unwrap().expect("the job").blocked.as_deref(), Some("it builds with features"));
+        assert!(job_info("w.yml", text, "ghost").unwrap().is_none());
+        assert!(job_info("w.yml", "on: [pull_request\n", "test").is_err());
     }
 }

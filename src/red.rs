@@ -52,7 +52,7 @@ impl Run {
 
 /// The line without carriage returns and ANSI codes (`gh run view` shows them as `^[[`), and without what GitHub puts in
 /// front of it: `job<TAB>step<TAB>` from `gh run view --log`, a byte order mark, and the timestamp.
-fn body(line: &str) -> String {
+pub(crate) fn body(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
     // `gh run view` shows the escape character as `^[`.
     let line = line.replace('\r', "").replace("^[[", "\x1b[");
@@ -310,6 +310,25 @@ pub(crate) fn failed_functions(text: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// Every test a log shows not passing, as `(binary, test)`, from its live and final status
+/// lines alike: a test may appear twice, and a retried one may appear as a failure first.
+/// The caller sorts and dedupes, as `explain` does.
+pub(crate) fn failed_tests(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines().map(body) {
+        // A Summary line has a status-shaped column too, and says nothing about one test.
+        if line.trim_start().starts_with("Summary [") {
+            continue;
+        }
+        if let Some((test, passed)) = status_line(&line)
+            && !passed
+        {
+            out.push((test.binary, test.name));
+        }
+    }
+    out
 }
 
 fn in_name(c: char) -> bool {
@@ -884,6 +903,15 @@ mod tests {
         ] {
             assert_eq!(defined(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn failed_tests_are_every_non_passing_status_line() {
+        // The live line and the one after the Summary say the same thing twice.
+        assert_eq!(failed_tests(&synthetic(1, &[FAIL_X])), [("a::b".into(), "t::x".into()), ("a::b".into(), "t::x".into())]);
+        assert_eq!(failed_tests(&synthetic(0, &[])), Vec::<(String, String)>::new());
+        // No Summary at all, as a log `gh` cuts short can be: the status line is enough.
+        assert_eq!(failed_tests(FAIL_X), [("a::b".into(), "t::x".into())]);
     }
 
     #[test]

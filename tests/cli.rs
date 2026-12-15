@@ -1787,3 +1787,362 @@ fn contains_reads_the_changed_files_in_a_repository() {
     assert_eq!(plan_paths(&root, "src/a.rs\n", &["--check", "loom"], None).1, "loom=true\n");
     git(&root, &["sparse-checkout", "disable"]);
 }
+
+#[cfg(unix)]
+struct ExplainWorld {
+    root: PathBuf,
+    ids: Vec<String>,
+    side: String,
+    bin: PathBuf,
+    fake: PathBuf,
+}
+
+#[cfg(unix)]
+fn explain_world(name: &str) -> ExplainWorld {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let root = tmp.join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(tmp.join(format!("{name}_server")));
+    let _ = std::fs::remove_dir_all(tmp.join(format!("{name}_fake")));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q", "-b", "main"]);
+    let commit_at = |root: &Path, subject: &str, date: &str| -> String {
+        git(root, &["add", "-A"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+        let out = Command::new("git")
+            .args(id)
+            .args(["commit", "-qm", subject])
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .current_dir(root)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(root).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let workflow = "on: push\nenv:\n  CARGO_TERM_COLOR: always\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      PBT_SEED: \"42\"\n      RELEASE: ${{ steps.changes.outputs.release }}\n      EVENT: push\n    steps:\n      - run: cargo nextest run --locked\n  static:\n    runs-on: ubuntu-latest\n    env:\n      EVENT: push\n    steps:\n      - run: scripts/lint.sh\n  integration:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres\n";
+    let config = "[check.rust]\npaths = ['**/*.rs']\n\n[[replay]]\njob = 'ci/test'\ncopy = ['PBT_SEED']\nignore = ['EVENT', 'RELEASE']\n\n[[replay]]\njob = 'ci/static'\nignore = ['EVENT']\n";
+    write(&root, ".github/workflows/ci.yml", workflow);
+    write(&root, "ci-verdict.toml", config);
+    write(&root, "state", "ok\n");
+    write(&root, "src/lib.rs", "fn a() {}\n\n");
+    let mut ids = vec![commit_at(&root, "base", "2026-12-01T00:00:00Z")];
+    write(&root, "one", "one\n");
+    ids.push(commit_at(&root, "one (#1)", "2026-12-02T00:00:00Z"));
+    write(&root, "src/lib.rs", "fn a() {}\nlet x = env!(\"X\");\n");
+    ids.push(commit_at(&root, "two (#2)", "2026-12-03T00:00:00Z"));
+    write(&root, "state", "bad\n");
+    write(&root, "src/test.rs", "#[test]\nfn wanted_test() {}\n");
+    write(&root, "crates/demo/Cargo.toml", "\n");
+    ids.push(commit_at(&root, "three (#3)", "2026-12-04T00:00:00Z"));
+    write(&root, "one", "four\n");
+    ids.push(commit_at(&root, "four (#4)", "2026-12-05T00:00:00Z"));
+    git(&root, &["checkout", "-q", "-b", "side"]);
+    write(&root, "one", "side\n");
+    git(&root, &["commit", "-qam", "side"]);
+    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+    let side = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    git(&root, &["checkout", "-q", "main"]);
+    let server = tmp.join(format!("{name}_server"));
+    std::fs::create_dir_all(server.join("o")).expect("mkdir");
+    git(&root, &["clone", "-q", "--bare", ".", server.join("o/r").to_str().expect("path")]);
+    let fake = tmp.join(format!("{name}_fake"));
+    let _ = std::fs::remove_dir_all(&fake);
+    let bin = fake.join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::create_dir_all(fake.join("tmp")).expect("mkdir");
+    let mut gh = format!("#!/bin/sh\ndir='{}'\necho \"$*\" >> \"$dir/calls\"\n", fake.display());
+    gh += r#"jobid=""; runid=""
+for a in "$@"; do
+  case "$a" in
+  *"/actions/jobs/"*"/logs"*) rest=${a##*/actions/jobs/}; jobid=${rest%%/*} ;;
+  *"/actions/runs/"*"/jobs"*) rest=${a##*/actions/runs/}; runid=${rest%%/*} ;;
+  esac
+done
+case "$*" in
+*"/commits/"*"/pulls"*) cat "$dir/pulls.json" ;;
+*"/actions/jobs/"*"/logs"*) if [ -f "$dir/log-$jobid" ]; then cat "$dir/log-$jobid"; else echo "fake gh: no log $jobid" >&2; exit 1; fi ;;
+*"/actions/workflows/"*"/runs"*) cat "$dir/greens.json" ;;
+*"actions/runs?head_sha="*) cat "$dir/pr-runs.json" ;;
+*"/actions/runs/"*"/jobs"*) cat "$dir/jobs-$runid.json" ;;
+*"/actions/runs/"*) cat "$dir/run.json" ;;
+*) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#;
+    std::fs::write(bin.join("gh"), &gh).expect("write gh");
+    let cargo = "#!/bin/sh\necho \"seed=${PBT_SEED:-unset}\" >> \"$FAKE/cargo.log\"\nif [ -e \"$FAKE/cargo-broken\" ]; then echo \"error[E0425]: cannot find value 'x' in this scope\" >&2; exit 101; fi\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-p\" ] && [ ! -e \"crates/$a\" ]; then echo \"error: package ID specification '$a' did not match any packages\" >&2; exit 101; fi\n  prev=$a\ndone\nif grep -q bad state; then echo \"        FAIL [   0.010s] (1/1) demo::e2e wanted_test\"; exit 100; fi\n";
+    std::fs::write(bin.join("cargo"), cargo).expect("write cargo");
+    for file in ["gh", "cargo"] {
+        std::fs::set_permissions(bin.join(file), PermissionsExt::from_mode(0o755)).expect("chmod");
+    }
+    let world = ExplainWorld { root, ids, side, bin, fake };
+    explain_reset(&world);
+    world
+}
+
+#[cfg(unix)]
+fn explain_reset(world: &ExplainWorld) {
+    let [c0, _, _, m3, m4] = [&world.ids[0], &world.ids[1], &world.ids[2], &world.ids[3], &world.ids[4]];
+    let _ = std::fs::remove_file(world.fake.join("cargo-broken"));
+    let run = format!(
+        r#"{{"name":"CI","workflow_id":7,"head_sha":"{m4}","created_at":"2026-12-05T01:00:00Z","event":"push","head_branch":"main","head_repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml"}}"#
+    );
+    std::fs::write(world.fake.join("run.json"), &run).expect("write");
+    let jobs = r#"{"jobs":[{"id":11,"name":"test","conclusion":"failure","labels":["ubuntu-latest"],"steps":[{"name":"Set up","conclusion":"success"},{"name":"Run cargo nextest run","conclusion":"failure"}]},{"id":12,"name":"ci","conclusion":"failure","labels":[],"steps":[{"name":"Run scripts/ci/result.sh","conclusion":"failure"}]},{"id":13,"name":"lint","conclusion":"success","labels":[],"steps":[]}]}"#;
+    std::fs::write(world.fake.join("jobs-1.json"), jobs).expect("write");
+    std::fs::write(world.fake.join("jobs-300.json"), r#"{"jobs":[{"id":31,"name":"test","conclusion":"success","labels":[],"steps":[]}]}"#)
+        .expect("write");
+    let greens = format!(
+        r#"{{"workflow_runs":[{{"id":102,"head_sha":"{m4}","created_at":"2026-12-06T00:00:00Z"}},{{"id":101,"head_sha":"{}","created_at":"2026-12-04T12:00:00Z"}},{{"id":100,"head_sha":"{c0}","created_at":"2026-12-01T01:00:00Z"}}]}}"#,
+        "f".repeat(40)
+    );
+    std::fs::write(world.fake.join("greens.json"), greens).expect("write");
+    std::fs::write(world.fake.join("pulls.json"), r#"[{"number":3,"head":{"sha":"aaaa"}}]"#).expect("write");
+    std::fs::write(
+        world.fake.join("pr-runs.json"),
+        r#"{"workflow_runs":[{"id":299,"name":"CI","event":"pull_request","created_at":"2026-12-02T06:00:00Z"},{"id":300,"name":"CI","event":"pull_request","created_at":"2026-12-02T12:00:00Z"}]}"#,
+    )
+    .expect("write");
+    let log = "2026-12-05T01:02:00.0000000Z   TRY 1 FAIL [   0.010s] (1/9) demo::e2e wanted_test\n2026-12-05T01:02:00.0000000Z     thread 'wanted_test' (12) panicked at src/test.rs:2:1:\n2026-12-05T01:02:00.0000000Z     banned: [\"/home/runner/work/r/r/demo/../src/lib.rs:2\"]\n";
+    std::fs::write(world.fake.join("log-11"), log).expect("write");
+    let _ = (m3, c0);
+}
+
+#[cfg(unix)]
+fn explain_counts(world: &ExplainWorld) {
+    std::fs::write(world.fake.join("cargo.log"), "").expect("truncate cargo");
+    let _ = std::fs::remove_file(world.fake.join("ran"));
+}
+
+#[cfg(unix)]
+fn explain_run_env(world: &ExplainWorld, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(args).current_dir(&world.root).env_remove("GITHUB_OUTPUT");
+    for name in [
+        "GITHUB_REF",
+        "GITHUB_REPOSITORY",
+        "GITHUB_SHA",
+        "GITHUB_WORKFLOW_REF",
+        "GITHUB_SERVER_URL",
+        "GITHUB_STEP_SUMMARY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "BRANCH",
+        "EXPLAIN_RED_HOST",
+        "EXPLAIN_RED_DIR",
+        "EXPLAIN_RED_CHECK",
+    ] {
+        command.env_remove(name);
+    }
+    let path = std::env::join_paths([world.bin.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))))
+        .expect("join");
+    command.env("PATH", path).env("TMPDIR", world.fake.join("tmp")).env("FAKE", &world.fake);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let out = command.output().expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(unix)]
+fn explain_one(world: &ExplainWorld, extra: &[&str]) -> (Option<i32>, String, String) {
+    explain_one_env(world, extra, &[])
+}
+
+#[cfg(unix)]
+fn explain_one_env(world: &ExplainWorld, extra: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let server =
+        world.fake.parent().expect("tmp").join(format!("{}_server", world.root.file_name().expect("name").to_str().expect("name")));
+    let url = format!("file://{}", server.display());
+    let mut args = vec!["explain", "1", "--repo", "o/r", "--github-url", url.as_str(), "--host", "linux"];
+    args.extend(extra);
+    explain_run_env(world, &args, envs)
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture walks every verdict in sequence, rewriting the fake gh answers between runs, as the script's test did"
+)]
+fn explain_names_the_merge_and_every_verdict() {
+    let world = explain_world("explain_happy");
+    let s = |i: usize| world.ids[i][..7].to_owned();
+    let (c0, m3, m4) = (world.ids[0].clone(), world.ids[3].clone(), world.ids[4].clone());
+
+    // Happy bisect through the derived nextest command: the crate came in with m3,
+    // so it can't run at the green commit, which counts as passing there.
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(err.contains(&format!("ci-verdict explain: checking {}", s(0))), "{err}");
+    assert!(out.contains(&format!("Last green: {} base ([run 100]", s(0))), "{out}");
+    assert!(out.contains("Merges since: 4."), "{out}");
+    assert!(out.contains("job `test`, step `Run cargo nextest run`, tests: wanted_test"), "{out}");
+    assert!(!out.contains("job `ci`"), "the summing job is dropped: {out}");
+    assert!(out.contains(&format!("It can't run at {}", s(0))), "{out}");
+    assert!(out.contains(&format!("The first failing merge: **{} three (#3)**", s(3))), "{out}");
+    assert!(out.contains("export PBT_SEED=42; cargo nextest run"), "{out}");
+    assert!(out.contains("The failed test `wanted_test` is new in this merge."), "{out}");
+    assert!(out.contains("#3's last CI run ([300]"), "{out}");
+    assert!(out.contains(&format!("tested it on main at {}", s(1))), "{out}");
+    assert!(out.contains(&format!("**{} two (#2)**: wrote src/lib.rs:2, where the failure points", s(2))), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {m3} -->")), "{out}");
+    let cargo = std::fs::read_to_string(world.fake.join("cargo.log")).expect("cargo log");
+    assert_eq!(cargo.lines().count(), 4, "green, red and two bisect runs: {cargo}");
+    assert!(cargo.lines().all(|l| l == "seed=42"), "{cargo}");
+    assert!(std::fs::read_dir(world.fake.join("tmp")).expect("tmp").next().is_none(), "the clone is removed");
+
+    // The checks run without the token, which `gh` still gets.
+    let token_check = "[[ -z \"${GH_TOKEN:-}${GITHUB_TOKEN:-}\" ]] || exit 3; ! grep -q bad state";
+    let (code, out, err) = explain_one_env(&world, &["--check-cmd", token_check], &[("GH_TOKEN", "secret")]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(&format!("The first failing merge: **{} three (#3)**", s(3))), "{out}");
+
+    // Outside: the same check fails at the green commit.
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "echo \"error[vulnerability]: new advisory\"; exit 1"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("**something outside the repository changed**") && out.contains("error[vulnerability]: new advisory"), "{out}");
+    assert!(!out.contains("### 2."), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI outside {c0} -->")), "{out}");
+
+    // Flaky: it passes at the red commit.
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "true"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("**the failure doesn't reproduce**") && out.contains("banned:"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI flaky {m4} -->")), "{out}");
+
+    // Other tests fail at the green commit: it can't run there usefully.
+    let other = r"printf '        FAIL [   0.010s] (1/1) demo::e2e other_test\n'; exit 1";
+    let (code, out, err) = explain_one(&world, &["--check-cmd", other]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("not in the tests that failed on main"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI other-tests {c0} -->")), "{out}");
+
+    // Can't run at the red commit either: no culprit.
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "exit 127"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("can't run at the red commit"), "{out}");
+    assert!(!out.contains("The first failing merge: **"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI cant-run {m4} -->")), "{out}");
+
+    // A Windows job is inferred, never run here: the merge that added the test.
+    explain_reset(&world);
+    let windows = r#"{"jobs":[{"id":11,"name":"test (windows)","conclusion":"failure","labels":["windows-latest"],"steps":[{"name":"Run cargo nextest run","conclusion":"failure"}]}]}"#;
+    std::fs::write(world.fake.join("jobs-1.json"), windows).expect("write");
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "echo x >>\"$FAKE/ran\"; false"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Inferred, not rerun: `test (windows)`: it needs windows."), "{out}");
+    assert!(out.contains(&format!("Inferred from the history: {} three (#3) (added the failed test `wanted_test`)", s(3))), "{out}");
+    assert!(out.contains("`gh workflow run .github/workflows/ci.yml -f job=<job> -f ref=<sha>`"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {m3} -->")), "{out}");
+    assert!(!world.fake.join("ran").exists(), "nothing ran: {out}");
+    explain_reset(&world);
+
+    // The static-job `== <name>: failed` mapping is dropped: no command known, inferred.
+    std::fs::write(
+        world.fake.join("jobs-1.json"),
+        r#"{"jobs":[{"id":14,"name":"static","conclusion":"failure","labels":["ubuntu-latest"],"steps":[{"name":"Checks","conclusion":"failure"}]}]}"#,
+    )
+    .expect("write");
+    std::fs::write(world.fake.join("log-14"), "== fmt: failed, exit 1 (1 s)\n== deny: failed, exit 1 (3 s)\n").expect("write");
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Inferred, not rerun: `static`: no command known for step 'Checks'."), "{out}");
+    assert!(out.contains("Can't tell which of the 4 merges without running the job at them:"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI unknown {c0}..{m4} -->")), "{out}");
+    assert!(std::fs::read_to_string(world.fake.join("cargo.log")).expect("cargo").is_empty(), "{out}");
+    explain_reset(&world);
+
+    // A scheduled run at the same commit as its last green, all inferred: outside or flaky.
+    let schedule = format!(
+        r#"{{"name":"CI","workflow_id":7,"head_sha":"{m4}","created_at":"2026-12-05T01:00:00Z","event":"schedule","head_branch":"main","head_repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml"}}"#
+    );
+    std::fs::write(world.fake.join("run.json"), schedule).expect("write");
+    std::fs::write(
+        world.fake.join("greens.json"),
+        format!(r#"{{"workflow_runs":[{{"id":104,"head_sha":"{m4}","created_at":"2026-12-04T23:00:00Z"}}]}}"#),
+    )
+    .expect("write");
+    std::fs::write(world.fake.join("jobs-1.json"), windows).expect("write");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Merges since: 0.") && out.contains("Nothing merged since the last green scheduled run"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI outside-or-flaky {m4} -->")), "{out}");
+    explain_reset(&world);
+
+    // No green run at an ancestor, and nothing failed.
+    std::fs::write(
+        world.fake.join("greens.json"),
+        format!(r#"{{"workflow_runs":[{{"id":102,"head_sha":"{m4}","created_at":"2026-12-06T00:00:00Z"}}]}}"#),
+    )
+    .expect("write");
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "echo x >>\"$FAKE/ran\"; true"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("No earlier green run of CI on main"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI no-green {m4} -->")), "{out}");
+    assert!(!world.fake.join("ran").exists(), "{out}");
+    explain_reset(&world);
+
+    std::fs::write(world.fake.join("jobs-1.json"), r#"{"jobs":[{"id":11,"name":"test","conclusion":"success","labels":[],"steps":[]}]}"#)
+        .expect("write");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("No job of this run failed"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI nothing-failed {m4} -->")), "{out}");
+    explain_reset(&world);
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_refuses_bad_runs_and_bad_inputs() {
+    let world = explain_world("explain_refused");
+    let m4 = world.ids[4].clone();
+    let pr = format!(
+        r#"{{"name":"CI","workflow_id":7,"head_sha":"{m4}","created_at":"2026-12-05T01:00:00Z","event":"pull_request","head_branch":"main","head_repository":{{"full_name":"fork/r"}},"path":".github/workflows/ci.yml"}}"#
+    );
+    std::fs::write(world.fake.join("run.json"), &pr).expect("write");
+    explain_counts(&world);
+    let (code, out, err) = explain_one(&world, &["--check-cmd", "echo x >>\"$FAKE/ran\"; true"]);
+    assert_eq!(code, Some(2), "{out}{err}");
+    assert!(out.contains("**explain-red failed**: refused: run 1 is a pull_request of fork/r:main"), "{out}");
+    assert!(!out.contains("explain-red verdict:"), "{out}");
+    assert!(!world.fake.join("ran").exists(), "{out}");
+    explain_reset(&world);
+
+    let side = format!(
+        r#"{{"name":"CI","workflow_id":7,"head_sha":"{}","created_at":"2026-12-05T01:00:00Z","event":"push","head_branch":"main","head_repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml"}}"#,
+        world.side
+    );
+    std::fs::write(world.fake.join("run.json"), &side).expect("write");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(2), "{out}{err}");
+    assert!(out.contains("**explain-red failed**: refused:") && out.contains(&world.side) && out.contains("not on main"), "{out}");
+    assert!(!out.contains("explain-red verdict:"), "{out}");
+    explain_reset(&world);
+
+    // Before any report: a non-numeric id, a missing repository and a malformed config.
+    let server = world.fake.parent().expect("tmp").join("explain_refused_server");
+    let url = format!("file://{}", server.display());
+    for (args, want) in [
+        (vec!["explain", "abc", "--repo", "o/r", "--github-url", url.as_str()], "not a run id"),
+        (vec!["explain", "1", "--github-url", url.as_str()], "--repo ($GITHUB_REPOSITORY)"),
+    ] {
+        let (code, out, err) = explain_run_env(&world, &args, &[]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    for bad in ["[[replay]]\njob = ''\n", "[[replay]]\njob = 'ci/test'\n[[replay]]\njob = 'ci/test'\n", "[check.x\n"] {
+        std::fs::write(world.root.join("bad.toml"), bad).expect("write");
+        let (code, out, err) =
+            explain_run_env(&world, &["explain", "1", "--repo", "o/r", "--github-url", &url, "--config", "bad.toml"], &[]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{bad:?}: {err}");
+        assert!(err.starts_with("ci-verdict: "), "{bad:?}: {err}");
+    }
+}

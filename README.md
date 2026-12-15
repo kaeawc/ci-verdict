@@ -241,6 +241,47 @@ It compares with the newest green push to the default branch, and for a push to 
 green, ci-verdict isn't downloaded. The commands it prints name each job as GitHub shows it, so that has to be what the workflow's
 `job` input takes.
 
+`explain` goes further: it reruns the failed jobs' checks at historical commits and names the merge that broke main, or
+says that nothing in the repository did, and why the culprit's pull request was green:
+
+```bash
+ci-verdict explain 12345678901
+```
+
+It reads the run with the authenticated `gh`, clones the repository bare, and explains only a `push` or `schedule` run of
+this repository on the default branch, at a commit on that branch in the clone: it runs that commit's code, so never anyone
+else's. Progress (`ci-verdict explain: checking <sha>`) goes to stderr and the Markdown report to stdout, ending in a
+`<!-- explain-red verdict: <workflow> <verdict> -->` marker. First it reruns the failed checks at the last green run of the
+same workflow and event: if they fail there too, something outside the repository changed. Then at the red commit: if
+they pass there, the failure doesn't reproduce. Otherwise it bisects the merges between, and says why the first failing
+merge's pull request was green — its checks never ran this workflow, skipped the job, or passed on an older main, naming
+the merges it didn't see that touch a file the failure points at or the merge changed. A check that can't run at the green
+commit (its command or a package it needs came in since) counts as passing there. A finished report exits 0 whatever its
+verdict; a refusal or a failure partway prints the report so far ending `**explain-red failed**: <why>` and exits 2, as do
+a non-numeric run id, a missing `--repo` (`$GITHUB_REPOSITORY`) and a malformed config, which are answered on stderr. The
+branch is `--branch` (default `$BRANCH`, else `main`), and `--github-url` defaults to `$GITHUB_SERVER_URL`, else
+`https://github.com`.
+
+Only some jobs are rerun, and only with plain commands: a nextest run of the failed tests, or a failed step that is a
+plain `cargo …` or `scripts/<path>.sh …` call, each through `bash -c` in a work tree added from the clone (removed with
+it; `--work-tree PATH` uses and keeps a checkout there instead). `--check-cmd CMD` runs CMD instead of the derived
+command for every rerun job. The checks run with `GH_TOKEN` and `GITHUB_TOKEN` removed. Any other job — another host
+(`--host` says which this machine is), services, a container, a matrix, `--features`, an environment the config doesn't
+account for, or no command known — is inferred from the history instead: the one merge in the range, or the one that
+added a failed test, with `gh workflow run <workflow> -f job=<job> -f ref=<sha>` to confirm.
+
+Which jobs may be rerun is the config's `replay` table, one entry per `<workflow-file-stem>/<job-id>`:
+
+```toml
+[[replay]]
+job = 'ci/test'
+copy = ['PBT_SEED']          # job-level env: keys copied into the rerun, plain literals only
+ignore = ['EVENT', 'RELEASE'] # job-level env: keys the rerun may leave out
+```
+
+An entry with an empty or repeated `job` is a malformed config. `--config` defaults to `ci-verdict.toml`; a missing file
+means an empty table, so every job is inferred. `plan` ignores the table.
+
 ## As a library
 
 The same decisions without git, files or a process to start:
@@ -257,9 +298,9 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Planned, or green |
+| 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`) |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 

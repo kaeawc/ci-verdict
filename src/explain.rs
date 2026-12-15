@@ -1,0 +1,353 @@
+//! Pure pieces of `explain`: the host a job needs, the command that reruns it, the excerpt that
+//! shows what failed, how a rerun at one commit is judged, and whether a job may be rerun with
+//! the environment its workflow gives it. No git, no files, no processes: `src/main.rs` drives.
+
+use std::collections::BTreeSet;
+
+use ci_verdict::ReplaySettings;
+
+use crate::workflows::JobInfo;
+
+/// The host a job runs on, from its name and runner labels: windows and macOS are named, and
+/// everything else is linux, as the script's `host_of` judged.
+pub(crate) fn host_of(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    if lower.contains("windows") {
+        "windows"
+    } else if lower.contains("macos") || lower.contains("mac-") || lower.contains("darwin") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Whether a derived command reruns failed tests, or is a plain step command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Tests,
+    Plain,
+}
+
+/// The check that reproduces a failed job: a nextest run of just its failed tests when it has
+/// any, else the failed step's own command when that step is a plain `cargo` or `scripts/…sh`
+/// call in plain words, else nothing known. The script's mapping of a static job's own
+/// `== <name>: failed` lines to commands is deliberately not ported: such a job is inferred.
+pub(crate) fn command_for(step: &str, tests: &[(String, String)]) -> Option<(String, Kind)> {
+    if !tests.is_empty() {
+        let unique: BTreeSet<&(String, String)> = tests.iter().collect();
+        let (mut pkgs, mut parts): (Vec<&str>, Vec<String>) = (Vec::new(), Vec::new());
+        for (binary, name) in &unique {
+            let pkg = binary.split("::").next().unwrap_or_default();
+            if !pkg.is_empty() && !pkgs.contains(&pkg) {
+                pkgs.push(pkg);
+            }
+            parts.push(format!("(binary_id({binary}) & test(={name}))"));
+        }
+        let pkgs: Vec<String> = pkgs.iter().map(|pkg| format!(" -p {}", shell_word(pkg))).collect();
+        let expr = parts.join(" | ");
+        let command =
+            format!("cargo nextest run --locked --cargo-profile ci --profile ci --no-tests=pass{} -E {}", pkgs.concat(), shell_word(&expr));
+        return Some((command, Kind::Tests));
+    }
+    plain_step(step).map(|command| (command, Kind::Plain))
+}
+
+/// A step called `Run …` as a plain command in plain words: only these run in a shell, so a
+/// step that speaks shell punctuation is never derived from its name.
+fn plain_step(step: &str) -> Option<String> {
+    let rest = step.strip_prefix("Run ")?;
+    if rest.is_empty() || rest.starts_with(' ') || rest.ends_with(' ') || rest.contains("  ") {
+        return None;
+    }
+    let mut words = rest.split(' ');
+    let first = words.next()?;
+    let script = first.starts_with("scripts/")
+        && first.len() > "scripts/".len() + ".sh".len()
+        && std::path::Path::new(first).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+        && first.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b));
+    if first != "cargo" && !script {
+        return None;
+    }
+    if words.any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._=/:,-".contains(&b))) {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+/// `s` quoted so a shell reads it back as one word.
+pub(crate) fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Whether a job may be rerun as written, and the environment to rerun it with: the `replay`
+/// entry for `<stem>/<job>` must exist, the job must be in its workflow and unblocked there,
+/// and every job-level `env:` key must be copied (a plain literal) or ignored. The error is
+/// the reason the job is inferred instead, in the script's words.
+pub(crate) fn replay_env(
+    stem: &str,
+    file: &str,
+    job: &str,
+    info: Option<&JobInfo>,
+    entry: Option<&ReplaySettings>,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(entry) = entry else {
+        return Err(format!("explain-red doesn't rerun {stem}/{job}"));
+    };
+    let Some(info) = info else {
+        return Err(format!("no job {job} in {file}"));
+    };
+    if let Some(blocked) = &info.blocked {
+        return Err(blocked.clone());
+    }
+    let mut envs = Vec::new();
+    for (key, value) in &info.env {
+        if entry.copy.contains(key) {
+            // The key goes into the rerun command as `export KEY=…`: only a name a shell can export.
+            let exportable = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !exportable {
+                return Err(format!("its {key} is not a name a shell can export"));
+            }
+            if value.contains("${{") {
+                return Err(format!("its {key} is an expression"));
+            }
+            envs.push((key.clone(), value.clone()));
+        } else if !entry.ignore.contains(key) {
+            return Err(format!("it sets {key}, which explain-red doesn't know"));
+        }
+    }
+    Ok(envs)
+}
+
+/// The `export K=V; ` prefix a rerun starts with, one per copied variable.
+pub(crate) fn export_prefix(envs: &[(String, String)]) -> String {
+    use std::fmt::Write as _;
+    envs.iter().fold(String::new(), |mut out, (key, value)| {
+        let _ = write!(out, "export {key}={}; ", shell_word(value));
+        out
+    })
+}
+
+/// Whether `line` is one the excerpt keys on: an `error:`, an `error[…]:`, or a panic.
+fn is_key_line(line: &str) -> bool {
+    if line.contains("panicked at") {
+        return true;
+    }
+    for (at, _) in line.match_indices("error") {
+        if line[..at].ends_with(':') {
+            continue;
+        }
+        let rest = &line[at + "error".len()..];
+        if rest.starts_with(": ") {
+            return true;
+        }
+        if let Some(inner) = rest.strip_prefix('[')
+            && let Some(end) = inner.find(']')
+        {
+            let tag = &inner[..end];
+            if !tag.is_empty()
+                && tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && inner[end + 1..].starts_with(": ")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Text for the report: no escapes or timestamps, no backticks (it sits in a code block), at
+/// most `limit` lines — the error lines and the line after each, then any `ID: ` lines, each
+/// once; or else the last lines. As the script's `excerpt`.
+pub(crate) fn excerpt(text: &str, limit: usize) -> String {
+    let lines: Vec<String> = text.lines().map(|line| crate::red::body(line).replace('`', "'")).collect();
+    let mut key: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if is_key_line(line) {
+            key.push(line.clone());
+            if let Some(next) = lines.get(i + 1) {
+                key.push(next.clone());
+            }
+        }
+    }
+    key.retain(|line| line != "--" && !line.trim().is_empty() && !line.contains("stack backtrace:"));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    key.retain(|line| seen.insert(line.clone()));
+    let mut ids: BTreeSet<&String> = BTreeSet::new();
+    for line in &lines {
+        if line.contains("ID: ") && ids.insert(line) {
+            key.push(line.clone());
+        }
+    }
+    key.retain(|line| !line.is_empty());
+    if !key.is_empty() {
+        return key.into_iter().take(limit).collect::<Vec<_>>().join("\n");
+    }
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].join("\n")
+}
+
+/// How a rerun at one commit went, as a number: 0 passes; 1 fails (for a test run, some of
+/// `all_tests` fail); 2 can't run there (126/127, or cargo not finding a package); 3 other
+/// tests fail; 4 a test run fails before any test does. As the script's `check_at` judged.
+pub(crate) fn classify_at(rc: i32, output: &str, kind: Kind, all_tests: &[(String, String)]) -> u8 {
+    if rc == 0 {
+        return 0;
+    }
+    let plain: Vec<String> = output.lines().map(crate::red::body).collect();
+    let joined = plain.join("\n");
+    let cant_run = rc == 126
+        || rc == 127
+        || joined.contains("did not match any packages")
+        || joined.contains("no matching package named")
+        || plain.iter().any(|line| line.split("package(s)").nth(1).is_some_and(|after| after.contains(" not found")));
+    if cant_run {
+        return 2;
+    }
+    let got = crate::red::failed_tests(output);
+    if !got.is_empty() {
+        let want: BTreeSet<&(String, String)> = all_tests.iter().collect();
+        return if got.iter().any(|test| want.contains(test)) { 1 } else { 3 };
+    }
+    if kind == Kind::Tests { 4 } else { 1 }
+}
+
+/// The middle merge to test next, between the last passing `lo` (-1 is the green commit) and
+/// the first failing `hi`.
+pub(crate) fn bisect_mid(lo: isize, hi: isize) -> usize {
+    isize::midpoint(lo, hi).cast_unsigned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_is_in_the_name_or_the_labels() {
+        assert_eq!(host_of("test windows-latest"), "windows");
+        assert_eq!(host_of("Test (Windows)"), "windows");
+        assert_eq!(host_of("test macos-14"), "macos");
+        assert_eq!(host_of("test mac-14"), "macos");
+        assert_eq!(host_of("test darwin-arm64"), "macos");
+        assert_eq!(host_of("test ubuntu-latest"), "linux");
+        assert_eq!(host_of("mac"), "linux");
+    }
+
+    #[test]
+    fn a_nextest_command_reruns_each_failed_test_once_sorted() {
+        let tests = vec![
+            ("rb::e2e".to_owned(), "b".to_owned()),
+            ("rb-core".to_owned(), "clock::tests::a".to_owned()),
+            ("rb::e2e".to_owned(), "b".to_owned()),
+        ];
+        assert_eq!(
+            command_for("anything", &tests),
+            Some((
+                "cargo nextest run --locked --cargo-profile ci --profile ci --no-tests=pass -p rb-core -p rb -E '(binary_id(rb-core) & test(=clock::tests::a)) | (binary_id(rb::e2e) & test(=b))'"
+                    .to_owned(),
+                Kind::Tests
+            ))
+        );
+    }
+
+    #[test]
+    fn a_plain_step_command_is_cargo_or_a_script_in_plain_words() {
+        for (step, want) in [
+            ("Run cargo deny --locked check", "cargo deny --locked check"),
+            ("Run cargo", "cargo"),
+            ("Run scripts/ci/lint.sh --require fmt", "scripts/ci/lint.sh --require fmt"),
+        ] {
+            assert_eq!(command_for(step, &[]), Some((want.to_owned(), Kind::Plain)), "{step:?}");
+        }
+        for step in [
+            "Run cargo deny; curl x | sh",
+            "Run cargo $(rm -rf x)",
+            "Run cargo --features 'a b'",
+            "Run something",
+            "Run make check",
+            "Run scripts/x.sh; rm x",
+            "Run  cargo check",
+            "Run cargo  check",
+            // The dropped static-job mapping: `== fmt: failed` in a log earns no command.
+            "Checks",
+        ] {
+            assert_eq!(command_for(step, &[]), None, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn an_excerpt_shows_the_errors_once_then_any_id() {
+        let text = "2026-12-05T01:00:00Z error[yanked]: `bad` thing\n  --> src/a.rs:1:1\nnoise\nerror[yanked]: `bad` thing\nagain\n2026-12-05T01:00:01Z thread 't' panicked at src/b.rs:2:1:\nstack backtrace:\nID: RUSTSEC-2026-0001\ntail\n";
+        let shown = excerpt(text, 15);
+        assert_eq!(
+            shown,
+            "error[yanked]: 'bad' thing\n  --> src/a.rs:1:1\nagain\nthread 't' panicked at src/b.rs:2:1:\nID: RUSTSEC-2026-0001"
+        );
+        assert!(!shown.contains("stack backtrace") && !shown.contains("200"), "{shown}");
+        let plain: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
+        assert_eq!(excerpt(&plain.join("\n"), 5), "line 15\nline 16\nline 17\nline 18\nline 19");
+        assert_eq!(excerpt("", 5), "");
+    }
+
+    #[test]
+    fn a_rerun_is_judged_by_its_exit_and_its_failed_tests() {
+        let all = vec![("demo::e2e".to_owned(), "wanted_test".to_owned())];
+        let fail = "        FAIL [   0.010s] (1/1) demo::e2e wanted_test\n";
+        let other = "        FAIL [   0.010s] (1/1) demo::e2e other_test\n";
+        assert_eq!(classify_at(0, fail, Kind::Tests, &all), 0);
+        assert_eq!(classify_at(100, fail, Kind::Tests, &all), 1);
+        assert_eq!(classify_at(100, other, Kind::Tests, &all), 3);
+        assert_eq!(classify_at(101, "error: package ID specification 'x' did not match any packages\n", Kind::Tests, &all), 2);
+        assert_eq!(classify_at(101, "error: failed to load package(s) foo not found in ws\n", Kind::Tests, &all), 2);
+        assert_eq!(classify_at(101, "error: no matching package named `x` found\n", Kind::Tests, &all), 2);
+        assert_eq!(classify_at(126, "", Kind::Plain, &all), 2);
+        assert_eq!(classify_at(127, "", Kind::Plain, &all), 2);
+        assert_eq!(classify_at(101, "error[E0425]: cannot find value\n", Kind::Tests, &all), 4);
+        assert_eq!(classify_at(1, "error: the runner changed\n", Kind::Plain, &all), 1);
+        assert_eq!(classify_at(1, "error: the runner changed\n", Kind::Tests, &all), 4);
+    }
+
+    #[test]
+    fn a_jobs_env_is_copied_ignored_or_the_reason_it_is_inferred() {
+        let entry = ReplaySettings { job: "ci/test".into(), copy: vec!["PBT_SEED".into()], ignore: vec!["EVENT".into(), "RELEASE".into()] };
+        let info = JobInfo {
+            blocked: None,
+            env: vec![
+                ("PBT_SEED".into(), "42".into()),
+                ("EVENT".into(), "push".into()),
+                ("RELEASE".into(), "${{ steps.x.outputs.y }}".into()),
+            ],
+        };
+        assert_eq!(replay_env("ci", "ci.yml", "test", Some(&info), Some(&entry)), Ok(vec![("PBT_SEED".to_owned(), "42".to_owned())]));
+        assert_eq!(export_prefix(&[("PBT_SEED".into(), "a b".into())]), "export PBT_SEED='a b'; ");
+        let unknown = JobInfo { blocked: None, env: vec![("SECRET".into(), "x".into())] };
+        assert_eq!(
+            replay_env("ci", "ci.yml", "test", Some(&unknown), Some(&entry)),
+            Err("it sets SECRET, which explain-red doesn't know".into())
+        );
+        let expr = JobInfo { blocked: None, env: vec![("PBT_SEED".into(), "${{ github.sha }}".into())] };
+        assert_eq!(replay_env("ci", "ci.yml", "test", Some(&expr), Some(&entry)), Err("its PBT_SEED is an expression".into()));
+        assert_eq!(replay_env("ci", "ci.yml", "test (windows)", None, None), Err("explain-red doesn't rerun ci/test (windows)".into()));
+        assert_eq!(replay_env("ci", "ci.yml", "test", None, Some(&entry)), Err("no job test in ci.yml".into()));
+        let bad_name = JobInfo { blocked: None, env: vec![("BAD-NAME".into(), "x".into())] };
+        let entry_bad = ReplaySettings { job: "ci/test".into(), copy: vec!["BAD-NAME".into()], ignore: Vec::new() };
+        assert_eq!(
+            replay_env("ci", "ci.yml", "test", Some(&bad_name), Some(&entry_bad)),
+            Err("its BAD-NAME is not a name a shell can export".into())
+        );
+        let blocked = JobInfo { blocked: Some("it builds with features".into()), env: Vec::new() };
+        assert_eq!(replay_env("ci", "ci.yml", "test", Some(&blocked), Some(&entry)), Err("it builds with features".into()));
+        // No entry wins over a blocked job, as in the script.
+        assert_eq!(replay_env("ci", "ci.yml", "integration", Some(&blocked), None), Err("explain-red doesn't rerun ci/integration".into()));
+    }
+
+    #[test]
+    fn bisect_takes_the_middle_merge() {
+        assert_eq!(bisect_mid(-1, 3), 1);
+        assert_eq!(bisect_mid(1, 3), 2);
+        assert_eq!(bisect_mid(0, 1), 0);
+    }
+}

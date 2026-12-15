@@ -1,6 +1,7 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
 mod crates;
+mod explain;
 mod fetch;
 mod prs;
 mod red;
@@ -15,7 +16,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 
-use ci_verdict::{Config, Plan, Settings};
+use ci_verdict::{Config, Plan, ReplaySettings, Settings};
 
 #[derive(Parser)]
 #[command(name = "ci-verdict", version, about, after_help = "Exit codes: 0 planned or green, 1 red, 2 can't decide.")]
@@ -106,6 +107,33 @@ enum Cmd {
         /// `https://github.com`.
         #[arg(long = "github-url", requires = "fetch")]
         github_url: Option<String>,
+    },
+    /// Rerun a failed run's checks through its history, and name the merge that broke it.
+    Explain {
+        /// The id of the run to explain.
+        run_id: String,
+        /// OWNER/REPO. Defaults to `$GITHUB_REPOSITORY`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The default branch the run must be of. Defaults to `$BRANCH`, else `main`.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Where the repository is, for the clone. Defaults to `$GITHUB_SERVER_URL`, else `https://github.com`.
+        #[arg(long = "github-url")]
+        github_url: Option<String>,
+        /// The work tree to check commits out in, kept as it is left. By default one is added from the clone
+        /// and removed with it.
+        #[arg(long = "work-tree", value_name = "PATH")]
+        work_tree: Option<PathBuf>,
+        /// A command to run instead of the derived one, for every job that is rerun.
+        #[arg(long = "check-cmd", value_name = "CMD")]
+        check_cmd: Option<String>,
+        /// The host this machine is, as `linux`, `macos` or `windows`. By default this machine's.
+        #[arg(long)]
+        host: Option<String>,
+        /// The config whose `replay` table says which jobs may be rerun. A missing file means none may.
+        #[arg(long, default_value = "ci-verdict.toml")]
+        config: PathBuf,
     },
 }
 
@@ -223,6 +251,9 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             )?;
             print!("{report}");
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Explain { run_id, repo, branch, github_url, work_tree, check_cmd, host, config } => {
+            explain_cmd(ExplainFlags { run_id, repo, branch, github_url, work_tree, check_cmd, host, config })
         }
     }
 }
@@ -409,6 +440,668 @@ fn fetch_main(
     }
     print!("{report}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `explain` is asked for, after the flags have been judged.
+struct ExplainArgs {
+    repo: String,
+    branch: String,
+    github_url: String,
+    host: String,
+    work_tree: Option<PathBuf>,
+    check_cmd: Option<String>,
+    replay: Vec<ReplaySettings>,
+}
+
+/// The flags of `explain`, before they are judged.
+struct ExplainFlags {
+    run_id: String,
+    repo: Option<String>,
+    branch: Option<String>,
+    github_url: Option<String>,
+    work_tree: Option<PathBuf>,
+    check_cmd: Option<String>,
+    host: Option<String>,
+    config: PathBuf,
+}
+
+/// `explain RUN_ID`: judge the flags first (exit 2 on stderr when they cannot be judged), then
+/// gather a report. A finished report exits 0 whatever its verdict; one that stops early prints
+/// what it has, ending in the failure line, and exits 2.
+fn explain_cmd(flags: ExplainFlags) -> anyhow::Result<ExitCode> {
+    let ExplainFlags { run_id, repo, branch, github_url, work_tree, check_cmd, host, config } = flags;
+    let run: u64 = run_id.parse().with_context(|| format!("explain {}: not a run id", escaped(&run_id)))?;
+    ensure!(run > 0, "explain {}: not a run id", escaped(&run_id));
+    let Some(repo) = flag_or_env(repo, "GITHUB_REPOSITORY") else {
+        anyhow::bail!("explain: missing --repo ($GITHUB_REPOSITORY): give the flag or set the environment variable");
+    };
+    let branch = flag_or_env(branch, "BRANCH").unwrap_or_else(|| "main".to_owned());
+    let github_url = flag_or_env(github_url, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
+    let host = host.filter(|value| !value.is_empty()).map_or_else(
+        || match std::env::consts::OS {
+            "macos" => "macos".to_owned(),
+            "windows" => "windows".to_owned(),
+            _ => "linux".to_owned(),
+        },
+        |value| value.to_lowercase(),
+    );
+    let replay = match std::fs::read_to_string(&config) {
+        Ok(text) => {
+            let settings = Settings::parse(&text).with_context(|| format!("{}", config.display()))?;
+            settings.validate().with_context(|| format!("{}", config.display()))?;
+            settings.replay
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", config.display())),
+    };
+    let args = ExplainArgs { repo, branch, github_url, host, work_tree, check_cmd: check_cmd.filter(|cmd| !cmd.is_empty()), replay };
+    let mut report = String::new();
+    match explain_inner(&mut report, &args, run) {
+        Ok((workflow, verdict)) => {
+            print!("{report}\n<!-- explain-red verdict: {} {} -->\n", escaped(&workflow), escaped(&verdict));
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            let reason = format!("{e:#}");
+            eprintln!("ci-verdict explain: failed: {}", escaped(&reason));
+            print!("{report}\n**explain-red failed**: {}\n", escaped(&reason));
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+/// The report for run `run`, appended to `report` as it goes, and its verdict. An error is a
+/// refusal or a failure partway: the caller prints the report so far with the reason.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the steps are one report in the script's order, each feeding the next: steps 1 and 2, then why the pull request was green"
+)]
+fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::Result<(String, String)> {
+    let raw = fetch::run(&args.repo, run).with_context(|| format!("can't read run {run} of {}", args.repo))?;
+    let workflow = raw.name.clone();
+    if (raw.event != "push" && raw.event != "schedule") || raw.head_branch != args.branch || raw.head_repository != args.repo {
+        anyhow::bail!(
+            "refused: run {run} is a {} of {}:{}, not a push to {}'s {} or a scheduled run",
+            raw.event,
+            raw.head_repository,
+            raw.head_branch,
+            args.repo,
+            args.branch
+        );
+    }
+    let run_kind = if raw.event == "schedule" { "scheduled run" } else { "run" };
+    let base_url = args.github_url.trim_end_matches('/');
+    let clone = fetch::Clone::new(&args.repo, &args.github_url).with_context(|| format!("can't clone {}", args.repo))?;
+    let dir = clone.repo();
+    // Only a commit on the branch, when the clone is judged: the checks run that commit's code.
+    let refused = |sha: &str| anyhow::anyhow!("refused: the run's commit {sha} is not on {} in this clone", args.branch);
+    let red = commit(&dir, &raw.head_sha).map_err(|_| refused(&raw.head_sha))?;
+    let tip = commit(&dir, &format!("refs/heads/{}", args.branch)).map_err(|_| refused(&raw.head_sha))?;
+    if !is_ancestor(&dir, &red, &tip).unwrap_or(false) {
+        return Err(refused(&raw.head_sha));
+    }
+    report
+        .push_str(&format!("## {workflow} is red on {}: [{run_kind} {run}]({base_url}/{}/actions/runs/{run})\n\n", args.branch, args.repo));
+    report.push_str(&format!("Red commit: {} {}\n", red::short(&red), subject_at(&dir, &red)));
+
+    let mut failed: Vec<fetch::RunJob> = fetch::run_jobs(&args.repo, run)
+        .with_context(|| format!("can't read the jobs of run {run}"))?
+        .into_iter()
+        .filter(|job| job.conclusion.as_deref() == Some("failure"))
+        .collect();
+    // The job named exactly `ci` only sums up the others: drop it when another job also failed.
+    if failed.iter().any(|job| job.name != "ci") {
+        failed.retain(|job| job.name != "ci");
+    }
+    if failed.is_empty() {
+        report.push_str("\nNo job of this run failed (cancelled or still running?): nothing to explain.\n");
+        return Ok((workflow, format!("nothing-failed {red}")));
+    }
+
+    let wf_text = git_in(&dir, &["show", &format!("{red}:{}", raw.path)])
+        .ok()
+        .filter(|out| out.status.success())
+        .map_or_else(String::new, |out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let wf_file = raw.path.rsplit('/').next().unwrap_or(&raw.path).to_owned();
+    let workflow_stem = wf_file.strip_suffix(".yaml").or_else(|| wf_file.strip_suffix(".yml")).unwrap_or(&wf_file).to_owned();
+    let (mut checks, mut kinds, mut ran_jobs, mut not_here): (Vec<String>, Vec<explain::Kind>, Vec<String>, Vec<String>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut all_tests_set, mut all_log): (BTreeSet<(String, String)>, String) = (BTreeSet::new(), String::new());
+    report.push_str("\nFailed:\n");
+    for job in &failed {
+        let log = match fetch::log(&args.repo, job.id) {
+            Ok(Some(text)) => text,
+            _ => String::new(),
+        };
+        all_log.push_str(&log);
+        let tests: Vec<(String, String)> = red::failed_tests(&log).into_iter().collect::<BTreeSet<_>>().into_iter().collect();
+        all_tests_set.extend(tests.iter().cloned());
+        let step =
+            job.steps.iter().find(|step| step.conclusion.as_deref() == Some("failure")).map_or_else(String::new, |step| step.name.clone());
+        report.push_str(&format!("- job `{}`, step `{}`", job.name, if step.is_empty() { "?" } else { &step }));
+        if !tests.is_empty() {
+            report.push_str(&format!(", tests: {}", tests.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        report.push('\n');
+        let needs = explain::host_of(&format!("{} {}", job.name, job.labels.join(" ")));
+        if needs != "linux" && needs != args.host {
+            not_here.push(format!("`{}`: it needs {needs}", job.name));
+            continue;
+        }
+        let entry = args.replay.iter().find(|entry| entry.job == format!("{workflow_stem}/{}", job.name));
+        let info = workflows::job_info(&wf_file, &wf_text, &job.name).ok().flatten();
+        let envs = match explain::replay_env(&workflow_stem, &wf_file, &job.name, info.as_ref(), entry) {
+            Ok(envs) => envs,
+            Err(reason) => {
+                not_here.push(format!("`{}`: {reason}", job.name));
+                continue;
+            }
+        };
+        let (command, kind) = match &args.check_cmd {
+            Some(cmd) => (cmd.clone(), explain::Kind::Plain),
+            None => {
+                if let Some(found) = explain::command_for(&step, &tests) {
+                    found
+                } else {
+                    not_here.push(format!("`{}`: no command known for step '{}'", job.name, if step.is_empty() { "?" } else { &step }));
+                    continue;
+                }
+            }
+        };
+        checks.push(format!("{}{command}", explain::export_prefix(&envs)));
+        kinds.push(kind);
+        ran_jobs.push(format!("`{}`", job.name));
+    }
+    let all_tests: Vec<(String, String)> = all_tests_set.into_iter().collect();
+    let key_log = explain::excerpt(&all_log, 200);
+
+    let mut greens = fetch::green_runs(&args.repo, raw.workflow_id, &args.branch, &raw.event, &raw.created_at)
+        .with_context(|| "can't read the earlier green runs")?;
+    greens.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    let mut green: Option<(String, u64)> = None;
+    for candidate in greens {
+        if candidate.created_at.as_str() >= raw.created_at.as_str() {
+            continue;
+        }
+        if candidate.head_sha == red && raw.event != "schedule" {
+            continue;
+        }
+        let Ok(full) = commit(&dir, &candidate.head_sha) else {
+            continue;
+        };
+        if is_ancestor(&dir, &full, &red).unwrap_or(false) {
+            green = Some((full, candidate.id));
+            break;
+        }
+    }
+    let Some((green, green_run)) = green else {
+        report.push_str(&format!(
+            "\nNo earlier green {run_kind} of {workflow} on {} at an ancestor of the red commit: nothing to compare with.\n",
+            args.branch
+        ));
+        return Ok((workflow, format!("no-green {red}")));
+    };
+    let merges = rev_list(&dir, &format!("{green}..{red}"))?;
+    let n = merges.len();
+    report.push_str(&format!(
+        "\nLast green: {} {} ([{run_kind} {green_run}]({base_url}/{}/actions/runs/{green_run})). Merges since: {n}.\n\n",
+        red::short(&green),
+        subject_at(&dir, &green),
+        args.repo
+    ));
+    for merge in &merges {
+        report.push_str(&format!("- {} {}\n", red::short(merge), subject_at(&dir, merge)));
+    }
+    let blame = blame_places(&dir, &red, &key_log);
+    let mut checker = Checker {
+        dir: &dir,
+        checks: &checks,
+        kinds: &kinds,
+        all_tests: &all_tests,
+        user_wt: args.work_tree.clone(),
+        default_wt: clone.worktree(),
+        wt: None,
+        outputs: std::collections::HashMap::new(),
+    };
+    let mut culprit = String::new();
+    if checks.is_empty() {
+        report.push_str("\n### 1, 2. Inferred, not rerun\n\n");
+        for reason in &not_here {
+            report.push_str(&format!("- Inferred, not rerun: {reason}.\n"));
+        }
+        report.push('\n');
+        if n == 0 {
+            report.push_str(&format!(
+                "Nothing merged since the last green {run_kind}, at the same commit: **something outside the repository changed** (an advisory, a tool, a service, the runner), or the failure is flaky. No merge is to blame.\n"
+            ));
+            return Ok((workflow, format!("outside-or-flaky {red}")));
+        }
+        let mut how = String::new();
+        if n == 1 {
+            culprit.clone_from(&merges[0]);
+            how.clone_from(&"the only merge in the range".to_owned());
+        } else {
+            for (_, test) in &all_tests {
+                let name = test.rsplit("::").next().unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let found = git_out(
+                    &dir,
+                    &[
+                        "log",
+                        "--first-parent",
+                        "--reverse",
+                        "--format=%H",
+                        "-S",
+                        &format!("fn {name}"),
+                        "--end-of-options",
+                        &format!("{green}..{red}"),
+                    ],
+                )
+                .unwrap_or_default();
+                if let Some(first) = found.lines().next().map(str::trim).filter(|sha| !sha.is_empty()) {
+                    culprit.clone_from(&first.to_owned());
+                    how = format!("added the failed test `{name}`");
+                    break;
+                }
+            }
+        }
+        let rerun = format!("`gh workflow run {} -f job=<job> -f ref=<sha>`", raw.path);
+        if culprit.is_empty() {
+            report.push_str(&format!("Can't tell which of the {n} merges without running the job at them: {rerun}.\n"));
+            return Ok((workflow, format!("unknown {green}..{red}")));
+        }
+        report.push_str(&format!(
+            "Inferred from the history: {} {} ({how}). Run the job at the merges to confirm: {rerun}.\n",
+            red::short(&culprit),
+            subject_at(&dir, &culprit)
+        ));
+    } else {
+        report.push_str("\n### 1. The last green commit, again\n\n");
+        report.push_str(&format!("Checks ({}): ", ran_jobs.join(", ")));
+        for check in &checks {
+            report.push_str(&format!("`{check}` "));
+        }
+        report.push('\n');
+        for reason in &not_here {
+            report.push_str(&format!("Inferred, not rerun: {reason}.\n"));
+        }
+        report.push('\n');
+        match checker.check_at(&green)? {
+            2 | 4 => {
+                report.push_str(&format!(
+                    "It can't run at {} (a command or package it needs isn't there, or it fails before running a test), so the check came in since. It counts as passing there.\n",
+                    red::short(&green)
+                ));
+                push_block(report, output_at(&checker, &green), 5);
+            }
+            3 => {
+                report.push_str(&format!(
+                    "It fails at {}, but not in the tests that failed on main: it can't run there, so this can't tell what changed.\n",
+                    red::short(&green)
+                ));
+                push_fence(report, output_at(&checker, &green), 20);
+                return Ok((workflow, format!("other-tests {green}")));
+            }
+            1 => {
+                report.push_str(&format!(
+                    "It fails at {} too, where {workflow} passed before: **something outside the repository changed** (an advisory, a tool, a service, the runner). No merge is to blame.\n",
+                    red::short(&green)
+                ));
+                push_fence(report, output_at(&checker, &green), 20);
+                return Ok((workflow, format!("outside {green}")));
+            }
+            _ => report.push_str(&format!("It passes at {}.\n", red::short(&green))),
+        }
+        report.push_str("\n### 2. The first failing merge\n\n");
+        let at_red = checker.check_at(&red)?;
+        match at_red {
+            2..=4 => {
+                if at_red == 3 {
+                    report.push_str(&format!(
+                        "It fails at the red commit {}, but not in the tests that failed on main: this can't tell which merge.\n",
+                        red::short(&red)
+                    ));
+                } else {
+                    report.push_str(&format!(
+                        "It can't run at the red commit {} either (a command or package it needs isn't there, or it fails before running a test): this can't tell which merge.\n",
+                        red::short(&red)
+                    ));
+                }
+                push_block(report, output_at(&checker, &red), 10);
+                return Ok((workflow, format!("cant-run {red}")));
+            }
+            1 if n == 0 => {
+                report.push_str(&format!(
+                    "It passed at {} and fails there now, with nothing merged since: **something outside the repository changed**, or the failure is flaky. No merge is to blame.\n",
+                    red::short(&green)
+                ));
+                push_block(report, output_at(&checker, &red), 15);
+                return Ok((workflow, format!("outside-or-flaky {red}")));
+            }
+            1 => {
+                // Bisect: merges[lo] passes (-1 is the green commit), merges[hi] fails. A merge
+                // where the check can't run counts as passing; one that doesn't build as failing.
+                let (mut lo, mut hi, mut runs) = (-1_isize, n.cast_signed() - 1, 2_usize);
+                while hi - lo > 1 {
+                    let mid = explain::bisect_mid(lo, hi);
+                    runs += 1;
+                    if matches!(checker.check_at(&merges[mid])?, 1 | 4) {
+                        hi = mid.cast_signed();
+                    } else {
+                        lo = mid.cast_signed();
+                    }
+                }
+                culprit.clone_from(&merges[hi.cast_unsigned()]);
+                report.push_str(&format!(
+                    "It fails at the red commit. The first failing merge: **{} {}** ({n} merge(s), {runs} runs).\n",
+                    red::short(&culprit),
+                    subject_at(&dir, &culprit)
+                ));
+                push_fence(report, output_at(&checker, &culprit), 15);
+            }
+            _ => {
+                if not_here.is_empty() {
+                    report.push_str(&format!(
+                        "It passes at the red commit {}: **the failure doesn't reproduce**. A flaky test or the runner, not a merge.\n",
+                        red::short(&red)
+                    ));
+                } else {
+                    report.push_str(&format!(
+                        "It passes at the red commit {}: **the failure of {} doesn't reproduce**. A flaky test or the runner, not a merge. The jobs above it didn't rerun may still have failed for a merge.\n",
+                        red::short(&red),
+                        ran_jobs.join(", ")
+                    ));
+                }
+                push_fence(report, &all_log, 15);
+                return Ok((workflow, format!("flaky {red}")));
+            }
+        }
+    }
+
+    report.push_str("\n### 3. Why its pull request was green\n\n");
+    for (_, test) in &all_tests {
+        let name = test.rsplit("::").next().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let found = git_out(
+            &dir,
+            &["log", "-1", "--format=%H", "-S", &format!("fn {name}"), "--end-of-options", &format!("{culprit}^..{culprit}")],
+        )
+        .unwrap_or_default();
+        if !found.trim().is_empty() {
+            report.push_str(&format!("- The failed test `{name}` is new in this merge.\n"));
+        }
+    }
+    let pulls = fetch::pulls_for_commit(&args.repo, &culprit).unwrap_or_default();
+    let Some(pr) = pulls.first() else {
+        report.push_str(&format!("- {} came from no pull request: it was pushed to {}.\n", red::short(&culprit), args.branch));
+        return Ok((workflow, format!("culprit {culprit}")));
+    };
+    let (pr_number, pr_head) = (pr.number, pr.head_sha.clone());
+    let pr_runs = fetch::runs_by_head_sha(&args.repo, &pr_head).with_context(|| format!("can't read the runs at {pr_head}"))?;
+    let mut ran_names: BTreeSet<String> = BTreeSet::new();
+    for candidate in &pr_runs {
+        if candidate.event.starts_with("pull_request") {
+            ran_names.insert(candidate.name.clone());
+        }
+    }
+    let mut candidates: Vec<fetch::HeadRun> = pr_runs
+        .into_iter()
+        .filter(|candidate| candidate.name == workflow && (candidate.event.starts_with("pull_request") || candidate.event == "merge_group"))
+        .collect();
+    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let Some(pr_run) = candidates.last() else {
+        let ran = if ran_names.is_empty() { "none".to_owned() } else { ran_names.into_iter().collect::<Vec<_>>().join(", ") };
+        let when = if raw.event == "schedule" { "on a schedule" } else { "after a merge" };
+        report.push_str(&format!("- #{pr_number} never ran {workflow}: its checks were {ran}. {workflow} runs only {when}, so this is the first time the change met it.\n"));
+        return Ok((workflow, format!("culprit {culprit}")));
+    };
+    let (pr_run_id, pr_run_at) = (pr_run.id, pr_run.created_at.clone());
+    let pr_url = format!("{base_url}/{}/actions/runs/{pr_run_id}", args.repo);
+    let pr_jobs = fetch::run_jobs(&args.repo, pr_run_id).with_context(|| format!("can't read the jobs of run {pr_run_id}"))?;
+    for job in &failed {
+        match pr_jobs.iter().find(|candidate| candidate.name == job.name) {
+            None => report.push_str(&format!(
+                "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (absent): the change skipped it.\n",
+                job.name
+            )),
+            Some(ran) => match ran.conclusion.as_deref() {
+                Some("success") => {}
+                Some(other) => report.push_str(&format!(
+                    "- #{pr_number}'s own run of `{}` ended {other}, and it merged anyway ([{pr_run_id}]({pr_url})).\n",
+                    job.name
+                )),
+                None => report.push_str(&format!(
+                    "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (null): the change skipped it.\n",
+                    job.name
+                )),
+            },
+        }
+    }
+    // The pull request's run tested it on main as main was when the run started.
+    let base_out =
+        git_out(&dir, &["rev-list", "-1", "--first-parent", &format!("--before={pr_run_at}"), "--end-of-options", &format!("{culprit}^")])
+            .with_context(|| "can't find the main the pull request's run tested")?;
+    let Some(base) = base_out.lines().next().map(str::trim).filter(|sha| !sha.is_empty()) else {
+        anyhow::bail!("can't find the main pull request {pr_number} tested");
+    };
+    let unseen = rev_list(&dir, &format!("{base}..{culprit}^"))?;
+    if unseen.is_empty() {
+        report.push_str(&format!(
+            "- #{pr_number}'s run ([{pr_run_id}]({pr_url})) tested it on {}, the main it merged onto: nothing changed underneath it.\n",
+            red::short(base)
+        ));
+        return Ok((workflow, format!("culprit {culprit}")));
+    }
+    report.push_str(&format!(
+        "- #{pr_number}'s last {workflow} run ([{pr_run_id}]({pr_url}), {pr_run_at}) tested it on main at {}. {} merge(s) landed before it that the run never saw:\n",
+        red::short(base),
+        unseen.len()
+    ));
+    let changed_by_pr = diff_names(&dir, &format!("{culprit}^"), &culprit);
+    let mut named = false;
+    for unseen_sha in &unseen {
+        let mut why = String::new();
+        let at: Vec<&str> = blame.iter().filter(|(sha, _)| sha == unseen_sha).map(|(_, place)| place.as_str()).collect();
+        if at.is_empty() {
+            for file in diff_names(&dir, &format!("{unseen_sha}^"), unseen_sha) {
+                if key_log.contains(&file) {
+                    why = format!("changes {file}, which the failure names");
+                    break;
+                }
+                if why.is_empty() && changed_by_pr.contains(&file) {
+                    why = format!("changes {file}, as #{pr_number} does");
+                }
+            }
+        } else {
+            why = format!("wrote {}, where the failure points", at.join(", "));
+        }
+        if why.is_empty() {
+            report.push_str(&format!("  - {} {}\n", red::short(unseen_sha), subject_at(&dir, unseen_sha)));
+        } else {
+            named = true;
+            report.push_str(&format!("  - **{} {}**: {why}\n", red::short(unseen_sha), subject_at(&dir, unseen_sha)));
+        }
+    }
+    if !named {
+        report.push_str(&format!("  None of them touches a file the failure names or #{pr_number} changes.\n"));
+    }
+    Ok((workflow, format!("culprit {culprit}")))
+}
+
+/// Runs the derived checks at commits already judged to be on the branch, in one work tree.
+struct Checker<'a> {
+    dir: &'a Path,
+    checks: &'a [String],
+    kinds: &'a [explain::Kind],
+    all_tests: &'a [(String, String)],
+    user_wt: Option<PathBuf>,
+    default_wt: PathBuf,
+    wt: Option<PathBuf>,
+    outputs: std::collections::HashMap<String, String>,
+}
+
+impl Checker<'_> {
+    /// The verdict at `sha`, its output remembered for the excerpt: 0 passes, 1 fails, 2 can't
+    /// run there, 3 other tests fail, 4 fails before any test. A checkout that fails is an error.
+    /// The checks run without `GH_TOKEN` or `GITHUB_TOKEN`, which only `gh` gets.
+    fn check_at(&mut self, sha: &str) -> anyhow::Result<u8> {
+        let wt = if let Some(wt) = &self.wt {
+            wt.clone()
+        } else {
+            let wt = self.user_wt.clone().unwrap_or_else(|| self.default_wt.clone());
+            if !wt.join(".git").exists() {
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(self.dir)
+                    .args(["worktree", "add", "-q", "--detach"])
+                    .arg(&wt)
+                    .arg(sha)
+                    .output()
+                    .context("start git worktree")?;
+                ensure!(out.status.success(), "can't make a work tree in {}", wt.display());
+            }
+            // A work tree the caller named is checked out with --force below: refuse one with changes
+            // in it rather than discard them. One explain made itself is clean by construction.
+            if self.user_wt.is_some() {
+                let status = git_in(&wt, &["status", "--porcelain"])?;
+                ensure!(status.status.success(), "git status in {}: {}", wt.display(), String::from_utf8_lossy(&status.stderr).trim());
+                ensure!(
+                    status.stdout.is_empty(),
+                    "refusing to check out commits in the dirty work tree {}: --work-tree is checked out with --force, so commit, stash or remove its changes first, or leave --work-tree out",
+                    wt.display()
+                );
+            }
+            self.wt = Some(wt.clone());
+            wt
+        };
+        let out = git_in(&wt, &["checkout", "-q", "--detach", "--force", sha])?;
+        ensure!(out.status.success(), "can't check out {} in {}", red::short(sha), wt.display());
+        eprintln!("ci-verdict explain: checking {}", red::short(sha));
+        let (mut combined, mut at) = (String::new(), 0_u8);
+        for (i, check) in self.checks.iter().enumerate() {
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(check)
+                .current_dir(&wt)
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN")
+                .output()
+                .context("start bash to rerun a check")?;
+            let rc = out.status.code().unwrap_or(1);
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            combined.push_str(&text);
+            if rc != 0 {
+                at = explain::classify_at(rc, &text, self.kinds[i], self.all_tests);
+                break;
+            }
+        }
+        self.outputs.insert(sha.to_owned(), combined);
+        Ok(at)
+    }
+}
+
+fn output_at<'a>(checker: &'a Checker<'_>, sha: &str) -> &'a str {
+    checker.outputs.get(sha).map_or("", String::as_str)
+}
+
+/// A fenced excerpt, always: as the script prints it where a verdict rests on it.
+fn push_fence(report: &mut String, text: &str, limit: usize) {
+    report.push_str(&format!("\n```text\n{}\n```\n", explain::excerpt(text, limit)));
+}
+
+/// A fenced excerpt, or nothing when it is empty.
+fn push_block(report: &mut String, text: &str, limit: usize) {
+    let shown = explain::excerpt(text, limit);
+    if !shown.trim().is_empty() {
+        report.push_str(&format!("\n```text\n{shown}\n```\n"));
+    }
+}
+
+/// `git` in `dir`, its stdout as text, or an error naming what it said.
+fn git_out(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = git_in(dir, args)?;
+    ensure!(out.status.success(), "git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The subject of `sha`.
+fn subject_at(dir: &Path, sha: &str) -> String {
+    git_out(dir, &["log", "-1", "--format=%s", "--end-of-options", sha])
+        .map_or_else(|_| String::new(), |s| s.trim_end_matches('\n').to_owned())
+}
+
+/// The commits `range` names, oldest first.
+fn rev_list(dir: &Path, range: &str) -> anyhow::Result<Vec<String>> {
+    let out = git_out(dir, &["rev-list", "--first-parent", "--reverse", "--end-of-options", range])?;
+    Ok(out.lines().map(str::trim).filter(|sha| !sha.is_empty()).map(str::to_owned).collect())
+}
+
+/// The files that changed from `a` to `b`.
+fn diff_names(dir: &Path, a: &str, b: &str) -> Vec<String> {
+    git_out(dir, &["diff", "--name-only", "--end-of-options", a, b])
+        .map_or_default(|out| out.lines().filter(|file| !file.is_empty()).map(str::to_owned).collect())
+}
+
+/// `<sha> <path>:<line>` for each place the failure points at: the commit that last changed
+/// that line, at `red`. Paths are trimmed from the left until one is tracked, as the script did.
+fn blame_places(dir: &Path, red: &str, key_log: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = key_log.chars().collect();
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-');
+    let mut places: BTreeSet<String> = BTreeSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 {
+                let mut k = i;
+                while k > 0 && allowed(chars[k - 1]) {
+                    k -= 1;
+                }
+                let path: String = chars[k..i].iter().collect();
+                if let Some(dot) = path.rfind('.') {
+                    let (stem, ext) = path.split_at(dot);
+                    if !stem.is_empty() && !ext[1..].is_empty() && ext[1..].bytes().all(|b| b.is_ascii_alphabetic()) {
+                        places.insert(format!("{path}:{}", chars[i + 1..j].iter().collect::<String>()));
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut blame = Vec::new();
+    for place in places.into_iter().take(50) {
+        let (mut path, line) = match place.rsplit_once(':') {
+            Some((path, line)) => (path.to_owned(), line),
+            None => continue,
+        };
+        while !path.is_empty() && !git_in(dir, &["cat-file", "-e", &format!("{red}:{path}")]).is_ok_and(|out| out.status.success()) {
+            match path.find('/') {
+                Some(at) => path = path[at + 1..].to_owned(),
+                None => path = String::new(),
+            }
+        }
+        if path.is_empty() {
+            continue;
+        }
+        let out = git_in(dir, &["blame", "--porcelain", "--first-parent", "-L", &format!("{line},{line}"), red, "--", &path]);
+        if let Ok(out) = out
+            && out.status.success()
+            && let Some(sha) = String::from_utf8_lossy(&out.stdout).split_whitespace().next()
+            && !sha.is_empty()
+        {
+            blame.push((sha.to_owned(), format!("{path}:{line}")));
+        }
+    }
+    blame
 }
 
 /// The plan for one path.
