@@ -1541,3 +1541,125 @@ fn cargo_settings_can_be_behind_a_link() {
         assert!(code == Some(2) && err.contains("but the checkout doesn't"), "{left_out}: {err}");
     }
 }
+
+/// A workflows directory under `CARGO_TARGET_TMPDIR` holding `files`.
+fn workflows_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    for (file, text) in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
+    }
+    root
+}
+
+/// This repository's own `ci` shape, with a `merge_group` trigger its `ci.yml` has not got yet.
+const CI_SHAPE: &str = "\
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+jobs:
+  scope:
+    runs-on: x
+  rust:
+    needs: scope
+    runs-on: x
+  policy:
+    needs: scope
+    runs-on: x
+  ci:
+    if: always()
+    needs: [scope, rust, policy]
+    runs-on: x
+";
+
+#[test]
+fn workflows_passes_on_a_required_check_that_always_reports() {
+    let dir = workflows_dir("workflows_good", &[("ci.yml", CI_SHAPE)]);
+    let (code, out, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "", ""), "{err}");
+    // The default directory is `.github/workflows`.
+    let root = workflows_dir("workflows_default", &[(".github/workflows/ci.yml", CI_SHAPE)]);
+    assert_eq!(ci_verdict_err(&root, &["workflows"]), (Some(0), String::new(), String::new()));
+}
+
+#[test]
+fn workflows_names_each_problem_and_a_dropped_need_turns_it_red() {
+    // One `needs:` entry dropped from a workflow like this repository's own: red, naming it.
+    let dropped = CI_SHAPE.replace(", policy]", "]");
+    assert_ne!(dropped, CI_SHAPE);
+    let dir = workflows_dir("workflows_dropped", &[("ci.yml", &dropped)]);
+    let (code, out, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.starts_with("ci-verdict workflows: ci.yml: job ci posts the required check ci but doesn't need policy"), "{err}");
+    // A `.yaml` is judged alongside a `.yml`; another file in the directory is not a workflow.
+    let bad = "on:\n  pull_request:\njobs:\n  ci:\n    runs-on: x\n";
+    let dir = workflows_dir(
+        "workflows_files",
+        &[("a.yaml", bad), ("b.txt", bad), ("c.yml", "on: [pull_request, merge_group]\njobs:\n  ci:\n    runs-on: x\n")],
+    );
+    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("a.yaml posts") && !err.contains("b.txt"), "{err}");
+    assert!(err.lines().all(|line| line.starts_with("ci-verdict workflows: ")), "{err}");
+}
+
+#[test]
+fn workflows_cannot_decide_without_workflows_to_read() {
+    let dir = workflows_dir("workflows_unreadable", &[("w.yml", "on: [pull_request\n")]);
+    let at = dir.to_str().expect("path").to_owned();
+    let gone = dir.join("gone").to_str().expect("path").to_owned();
+    for args in [
+        vec!["workflows", "--dir", gone.as_str()],
+        vec!["workflows", "--dir", at.as_str(), "--outside", "w.yml"],
+        vec!["workflows", "--dir", at.as_str(), "--outside", ":lint"],
+        vec!["workflows", "--dir", at.as_str(), "--outside", "w.yml:"],
+        vec!["workflows", "--dir", at.as_str(), "--required", ""],
+    ] {
+        let (code, out, _) = ci_verdict_err(&dir, &args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+    }
+    // The unparsable file itself, an empty directory, and a workflow that is a directory.
+    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    assert!(code == Some(2) && err.contains("w.yml") && err.contains("can't be read"), "{err}");
+    let empty = workflows_dir("workflows_empty", &[]);
+    assert_eq!(ci_verdict_err(&empty, &["workflows", "--dir", empty.to_str().expect("path")]).0, Some(2));
+    let dir = workflows_dir("workflows_is_a_dir", &[]);
+    std::fs::create_dir_all(dir.join("w.yml")).expect("mkdir");
+    assert_eq!(ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]).0, Some(2));
+}
+
+#[test]
+fn workflows_required_and_outside_come_from_the_command_line() {
+    // A check that is not the default `ci`.
+    let gate = "on:\n  pull_request:\njobs:\n  gate:\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_gate", &[("w.yml", gate)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    assert_eq!(at(&[]).0, Some(0), "gate posts no required check by default");
+    let (code, _, err) = at(&["--required", "gate"]);
+    assert!(code == Some(1) && err.contains("the required check gate"), "{err}");
+    assert_eq!(at(&["--required", "ci", "--required", "gate"]).0, Some(1));
+    assert_eq!(at(&["--required", "gate", "--required", "gate"]).2.matches("doesn't run on").count(), 1);
+
+    // A job left out with `--outside`, and one named that isn't there.
+    let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n  lint:\n    runs-on: x\n  ci:\n    if: always()\n    needs: [test]\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_outside", &[("w.yml", text)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    let (code, _, err) = at(&[]);
+    assert!(code == Some(1) && err.contains("doesn't need lint"), "{err}");
+    assert_eq!(at(&["--outside", "w.yml:lint"]), (Some(0), String::new(), String::new()));
+    for outside in ["w.yml:ghost", "absent.yml:ghost"] {
+        let (code, _, err) = at(&["--outside", outside]);
+        assert!(code == Some(1) && err.contains("--outside") && err.contains("doesn't have"), "{outside}: {err}");
+    }
+
+    // The help says what each `--outside` is.
+    let (code, out, _) = ci_verdict_err(&dir, &["workflows", "--help"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("--outside") && out.contains("deliberately left out") && out.contains("with its reason"), "{out}");
+}

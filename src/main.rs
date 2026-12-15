@@ -4,6 +4,7 @@ mod crates;
 mod fetch;
 mod prs;
 mod red;
+mod workflows;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -58,6 +59,20 @@ enum Cmd {
         /// GitHub's `toJSON(needs)`, in a file.
         #[arg(long)]
         needs: PathBuf,
+    },
+    /// Whether a required check always reports, in every workflow in a directory.
+    Workflows {
+        /// The directory of workflows.
+        #[arg(long, default_value = ".github/workflows")]
+        dir: PathBuf,
+        /// A required check, by the name its job posts: the job's `name:` if set, else its id.
+        /// Can be given more than once. Defaults to `ci`.
+        #[arg(long = "required", value_name = "NAME")]
+        required: Vec<String>,
+        /// Each one is a job deliberately left out of a required job's `needs:`, as
+        /// `<workflow>:<job>`, with its reason where it is left out. Can be given more than once.
+        #[arg(long = "outside", value_name = "WORKFLOW:JOB")]
+        outside: Vec<String>,
     },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
@@ -172,6 +187,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             print!("{}", verdict.summary);
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
+        Cmd::Workflows { dir, required, outside } => workflows(&dir, required, &outside),
         Cmd::Main { fetch, base, head, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
                 return fetch_main(&run, repo, branch, sha, workflow, github_url);
@@ -193,6 +209,58 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// `workflows`: one line per problem on stderr and exit 1, nothing and exit 0. A directory or
+/// workflow that can't be read or parsed is an error (exit 2), never a pass.
+fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::Result<ExitCode> {
+    ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
+    let required = if required.is_empty() { vec!["ci".to_owned()] } else { required };
+    let mut by_file: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for entry in outside {
+        let (file, job) = entry
+            .split_once(':')
+            .filter(|(file, job)| !file.is_empty() && !job.is_empty())
+            .with_context(|| format!("--outside {entry}: expected WORKFLOW:JOB"))?;
+        by_file.entry(file.to_owned()).or_default().push(job.to_owned());
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let path = entry.path();
+        if matches!(path.extension().and_then(|ext| ext.to_str()), Some("yml" | "yaml")) {
+            files.push((entry.file_name().to_string_lossy().into_owned(), path));
+        }
+    }
+    files.sort();
+    ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
+    let (mut red, mut seen) = (false, BTreeSet::new());
+    for (file, path) in &files {
+        seen.insert(file.clone());
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let jobs: &[String] = match by_file.get(file) {
+            Some(jobs) => jobs,
+            None => &[],
+        };
+        let found = workflows::problems(file, &text, &required, jobs).with_context(|| format!("{}", path.display()))?;
+        for problem in &found {
+            eprintln!("ci-verdict workflows: {}", escaped(problem));
+        }
+        red |= !found.is_empty();
+    }
+    for (file, jobs) in &by_file {
+        if seen.contains(file) {
+            continue;
+        }
+        let mut named = BTreeSet::new();
+        for job in jobs {
+            if named.insert(job.as_str()) {
+                eprintln!("ci-verdict workflows: {}", escaped(&workflows::outside_problem(file, job)));
+                red = true;
+            }
+        }
+    }
+    Ok(if red { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
 /// The report for `logs` over the merges after `base` up to `head` in `dir`, as Markdown.
