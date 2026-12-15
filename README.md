@@ -127,6 +127,24 @@ skipped is red, so a typo in a job's condition can't pass as green. A job the pl
 green when it succeeded or was skipped, such as a bookkeeping job, or one with an `if:` of its own. Whatever the plan says, a
 job that failed or was cancelled is red.
 
+`workflows` checks that a required check always reports. It reads every `.yml` and `.yaml` workflow in
+`.github/workflows` (give `--dir` for another directory), parses each as YAML, and for every workflow with a
+job posting a required check — the job's `name:` if set, else its id, for each `--required` name (repeatable,
+default `ci`) — it names each way the check could fail to report, or report green when a job it needed failed:
+the workflow must run on `pull_request` and `merge_group`, neither filtered by `paths:` or `paths-ignore:`, and
+a `types:` on `pull_request` must keep `opened`, `synchronize` and `reopened`; with `needs:`, the job's `if:`
+must be `always()` or `!cancelled()` (also as `${{ always() }}`), and without `needs:` it must have no `if:` at
+all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`; and it must
+need every other job of the workflow, every name in its `needs:` being a job of that workflow. A job
+deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
+left out; an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
+required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
+exit code is 1; nothing to say is 0, and a directory or workflow that cannot be read or parsed is 2:
+
+```bash
+ci-verdict workflows --outside ci.yml:cache-prune
+```
+
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
 `JOB=FILE`; it needs no network:
 
@@ -216,8 +234,8 @@ cargo add ci-verdict --no-default-features
 | Code | Meaning |
 | --- | --- |
 | 0 | Planned, or green |
-| 1 | Red: a check failed, was cancelled, or was planned and didn't run |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
+| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`) |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests. `main` only exits 0 or 2 |
 
 ## Limits
 
@@ -226,6 +244,8 @@ cargo add ci-verdict --no-default-features
 - A config can have 1000 checks, patterns and crates, and 64 kB of them.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
+- `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
+  nothing in a field it judges — is exit 2, never a pass.
 
 ## License
 

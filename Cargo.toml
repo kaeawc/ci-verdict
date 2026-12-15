@@ -21,7 +21,7 @@ required-features = ["cli"]
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:clap", "dep:serde_json"]
+cli = ["dep:anyhow", "dep:clap", "dep:saphyr", "dep:serde_json"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -31,6 +31,8 @@ globset = { version = "0.4.22", default-features = false }
 regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
+# `workflows` judges real YAML: the shell version it replaces could not judge indentation, anchors, or a `needs:` written as a list.
+saphyr = { version = "0.4", optional = true, default-features = false }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]

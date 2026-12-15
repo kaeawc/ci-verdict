@@ -14,6 +14,8 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument.
+- `src/workflows.rs`: whether a required check always reports, parsed as YAML. Pure: text in, problems out; what it
+  cannot read is an error.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
@@ -42,6 +44,10 @@ cargo fmt --check && cargo lint && cargo t
 
 CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`, actionlint,
 zizmor, shellcheck and typos. `ci` is the one check to require.
+
+`ci-verdict workflows` is not one of CI's gates yet: CI installs the pinned released binary, which has no `workflows`
+until the next release, and calling it from `ci.yml` follows that release. This repository's `ci.yml` also has no
+`merge_group` trigger yet, so the check would fail on it today.
 
 ## Releasing
 
