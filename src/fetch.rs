@@ -5,7 +5,7 @@
 //! Every function answers with what it read, or an error that names what it asked for. Only a log can be gone without
 //! stopping the report, so that is `Option` and the caller says what it left out.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, ensure};
@@ -82,6 +82,7 @@ pub(crate) struct Run {
     pub(crate) path: String,
     pub(crate) event: String,
     pub(crate) head_repository: String,
+    pub(crate) html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +103,8 @@ struct RunJson {
     event: String,
     #[serde(default)]
     head_repository: Option<HeadRepository>,
+    #[serde(default)]
+    html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +128,7 @@ pub(crate) fn run(repo: &str, run: u64) -> anyhow::Result<Run> {
         path: raw.path,
         event: raw.event,
         head_repository: raw.head_repository.map_or_default(|head| head.full_name),
+        html_url: raw.html_url,
     })
 }
 
@@ -227,6 +231,8 @@ struct WorkflowRunJson {
     head_sha: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    conclusion: Option<String>,
 }
 
 /// A pull request a commit came from.
@@ -286,6 +292,182 @@ pub(crate) fn merged_prs(repo: &str, branch: &str) -> anyhow::Result<Vec<Pr>> {
     let args = ["pr", "list", "--repo", repo, "--state", "merged", "--base", branch, "--limit", "60", "--json", FIELDS];
     let text = gh(&args, &asked)?;
     serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh pr list` prints"))
+}
+
+/// A workflow of a repository, by name and id.
+pub(crate) struct Workflow {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+}
+
+#[derive(Deserialize)]
+struct WorkflowsJson {
+    #[serde(default)]
+    workflows: Vec<WorkflowJson>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowJson {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
+}
+
+/// The workflows of `repo`, first page.
+pub(crate) fn workflows(repo: &str) -> anyhow::Result<Vec<Workflow>> {
+    let url = format!("repos/{repo}/actions/workflows?per_page=100");
+    let asked = format!("the workflows of {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: WorkflowsJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw.workflows.into_iter().map(|workflow| Workflow { id: workflow.id, name: workflow.name }).collect())
+}
+
+/// A finished run of a workflow, as `explain-issue` picks the latest of.
+pub(crate) struct WorkflowRunSummary {
+    pub(crate) id: u64,
+    pub(crate) created_at: String,
+    pub(crate) conclusion: String,
+}
+
+/// The newest finished runs of workflow `workflow` on `branch` for `event`, in API order.
+pub(crate) fn workflow_runs(repo: &str, workflow: u64, branch: &str, event: &str) -> anyhow::Result<Vec<WorkflowRunSummary>> {
+    let url = format!("repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&event={event}&status=completed&per_page=20");
+    let asked = format!("the finished {event} runs of workflow {workflow} on {branch} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: WorkflowRunsJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw
+        .workflow_runs
+        .into_iter()
+        .map(|run| WorkflowRunSummary { id: run.id, created_at: run.created_at, conclusion: run.conclusion.unwrap_or_default() })
+        .collect())
+}
+
+/// The open issues with `label` in `repo`, oldest first.
+pub(crate) fn open_issues(repo: &str, label: &str) -> anyhow::Result<Vec<u64>> {
+    let asked = format!("the open issues labeled {label} in {repo}");
+    let args = ["issue", "list", "--repo", repo, "--label", label, "--state", "open", "--json", "number", "--jq", ".[].number"];
+    let text = gh(&args, &asked)?;
+    let mut numbers = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let number = line.trim().parse().with_context(|| format!("gh: `{}` is not an issue number", crate::escaped(line)))?;
+        numbers.push(number);
+    }
+    numbers.sort_unstable();
+    Ok(numbers)
+}
+
+/// The body of issue `number` in `repo`.
+pub(crate) fn issue_body(repo: &str, number: u64) -> anyhow::Result<String> {
+    let asked = format!("issue {number} in {repo}");
+    let n = number.to_string();
+    gh(&["issue", "view", &n, "--repo", repo, "--json", "body", "--jq", ".body"], &asked)
+}
+
+#[derive(Deserialize)]
+struct CommentJson {
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    user: Option<CommentUser>,
+}
+
+#[derive(Deserialize)]
+struct CommentUser {
+    #[serde(default)]
+    login: String,
+}
+
+/// The bodies of the comments on issue `number` by `bot`, every page.
+pub(crate) fn bot_comment_bodies(repo: &str, number: u64, bot: &str) -> anyhow::Result<Vec<String>> {
+    let url = format!("repos/{repo}/issues/{number}/comments?per_page=100");
+    let asked = format!("the comments on issue {number} in {repo}");
+    let text = gh(&["api", "--paginate", &url], &asked)?;
+    // `--paginate` prints one JSON array per page, back to back.
+    let mut bodies = Vec::new();
+    for page in serde_json::Deserializer::from_str(&text).into_iter::<Vec<CommentJson>>() {
+        let page = page.with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+        bodies.extend(
+            page.into_iter().filter(|comment| comment.user.as_ref().is_some_and(|user| user.login == bot)).map(|comment| comment.body),
+        );
+    }
+    Ok(bodies)
+}
+
+/// `text` in a file of its own under the temp dir, and the folder holding it: the caller removes
+/// the folder after the call, whatever it said.
+fn temp_body(text: &str) -> anyhow::Result<PathBuf> {
+    let dir = temporary()?;
+    let file = dir.join("body");
+    if let Err(e) = std::fs::write(&file, text) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e).with_context(|| format!("write {}", file.display()));
+    }
+    Ok(file)
+}
+
+fn remove_temp_body(file: &Path) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Creates `label` in `repo` if it is not there. Its failure is ignored, as the script's was: the
+/// label may already exist, and creating the issue is what tells.
+pub(crate) fn create_label(repo: &str, label: &str) {
+    let asked = format!("create the label {label} in {repo}");
+    let _created: anyhow::Result<String> =
+        gh(&["label", "create", label, "--repo", repo, "--color", "B60205", "--description", "explain-red: why main is red"], &asked);
+}
+
+/// Opens an issue in `repo` with `title`, `label` and `body`, and answers with its number, read
+/// from the URL `gh` prints.
+pub(crate) fn create_issue(repo: &str, title: &str, label: &str, body: &str) -> anyhow::Result<u64> {
+    let file = temp_body(body)?;
+    let path = file.to_string_lossy().into_owned();
+    let asked = format!("create an issue in {repo}");
+    let made = gh(&["issue", "create", "--repo", repo, "--title", title, "--label", label, "--body-file", &path], &asked);
+    remove_temp_body(&file);
+    let text = made?;
+    let url = text.split_whitespace().last().unwrap_or_default().trim_end_matches('/');
+    let number = url.rsplit('/').next().unwrap_or_default();
+    number.parse().with_context(|| format!("gh: `{}` is not the URL of an issue in {repo}", crate::escaped(url)))
+}
+
+/// Replaces the body of issue `number` in `repo` with `body`.
+pub(crate) fn edit_issue_body(repo: &str, number: u64, body: &str) -> anyhow::Result<()> {
+    let file = temp_body(body)?;
+    let path = file.to_string_lossy().into_owned();
+    let n = number.to_string();
+    let asked = format!("edit issue {number} in {repo}");
+    let edited = gh(&["issue", "edit", &n, "--repo", repo, "--body-file", &path], &asked);
+    remove_temp_body(&file);
+    edited.map(|_| ())
+}
+
+/// Comments `body` on issue `number` in `repo`, through a body file.
+pub(crate) fn comment_issue(repo: &str, number: u64, body: &str) -> anyhow::Result<()> {
+    let file = temp_body(body)?;
+    let path = file.to_string_lossy().into_owned();
+    let n = number.to_string();
+    let asked = format!("comment on issue {number} in {repo}");
+    let commented = gh(&["issue", "comment", &n, "--repo", repo, "--body-file", &path], &asked);
+    remove_temp_body(&file);
+    commented.map(|_| ())
+}
+
+/// Comments `body` on issue `number` in `repo`, as the script's `--body` for a short comment.
+pub(crate) fn comment_issue_text(repo: &str, number: u64, body: &str) -> anyhow::Result<()> {
+    let n = number.to_string();
+    let asked = format!("comment on issue {number} in {repo}");
+    gh(&["issue", "comment", &n, "--repo", repo, "--body", body], &asked).map(|_| ())
+}
+
+/// Closes issue `number` in `repo` with `comment`.
+pub(crate) fn close_issue(repo: &str, number: u64, comment: &str) -> anyhow::Result<()> {
+    let n = number.to_string();
+    let asked = format!("close issue {number} in {repo}");
+    gh(&["issue", "close", &n, "--repo", repo, "--comment", comment], &asked).map(|_| ())
 }
 
 /// A bare clone of the repository in a folder of its own, removed when this is dropped.

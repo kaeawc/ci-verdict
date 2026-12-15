@@ -2146,3 +2146,424 @@ fn explain_refuses_bad_runs_and_bad_inputs() {
         assert!(err.starts_with("ci-verdict: "), "{bad:?}: {err}");
     }
 }
+
+/// A fake `gh` keeping issues in `fake/issues/<n>/{state,body,comments}` and answering `gh api`
+/// paths from the route table in `fake/routes` (`<glob> <file>` a line, first match wins). Every
+/// call is logged in `fake/calls`.
+#[cfg(unix)]
+struct IssueWorld {
+    root: PathBuf,
+    bin: PathBuf,
+    fake: PathBuf,
+}
+
+#[cfg(unix)]
+fn issue_world(name: &str) -> IssueWorld {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let root = tmp.join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let fake = tmp.join(format!("{name}_fake"));
+    let _ = std::fs::remove_dir_all(&fake);
+    let bin = fake.join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::create_dir_all(fake.join("issues")).expect("mkdir");
+    std::fs::create_dir_all(fake.join("tmp")).expect("mkdir");
+    let mut script = format!("#!/bin/sh\ndir='{}'\necho \"$*\" >> \"$dir/calls\"\n", fake.display());
+    script += r#"flag() {
+  f=$1; shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "$f" ]; then printf '%s' "$2"; return 0; fi
+    shift
+  done
+  return 1
+}
+new_issue() {
+  n=$(( $(ls "$dir/issues" | wc -l | tr -d ' ') + 10 ))
+  mkdir "$dir/issues/$n"
+  printf 'open\n' > "$dir/issues/$n/state"
+  cat "$1" > "$dir/issues/$n/body"
+  : > "$dir/issues/$n/comments"
+  printf '%s' "$n"
+}
+case "$1" in
+api)
+  path=""
+  for a in "$@"; do case "$a" in repos/*) path=$a ;; esac; done
+  while read -r glob file; do
+    case "$path" in
+      $glob) cat "$dir/$file"; exit 0 ;;
+    esac
+  done < "$dir/routes"
+  echo "fake gh: no route for $path" >&2; exit 1 ;;
+label)
+  if [ -e "$dir/label-fail" ]; then echo "fake gh: label" >&2; exit 1; fi
+  exit 0 ;;
+issue)
+  case "$2" in
+  list)
+    for d in "$dir"/issues/*/; do
+      if [ -e "$d/state" ] && [ "$(cat "$d/state")" = open ]; then basename "$d"; fi
+    done | sort -n ;;
+  create)
+    if [ -e "$dir/race" ]; then
+      rm "$dir/race"
+      printf 'other\n' > "$dir/other-body"
+      new_issue "$dir/other-body" >/dev/null
+    fi
+    n=$(new_issue "$(flag --body-file "$@")")
+    echo "https://github.com/o/r/issues/$n" ;;
+  view) cat "$dir/issues/$3/body" ;;
+  edit) cat "$(flag --body-file "$@")" > "$dir/issues/$3/body" ;;
+  comment)
+    f=$(flag --body-file "$@")
+    if [ -n "$f" ]; then cat "$f" >> "$dir/issues/$3/comments"; else flag --body "$@" >> "$dir/issues/$3/comments"; fi
+    printf '\n---\n' >> "$dir/issues/$3/comments" ;;
+  close)
+    printf 'closed\n' > "$dir/issues/$3/state"
+    flag --comment "$@" >> "$dir/issues/$3/comments"
+    printf '\n---\n' >> "$dir/issues/$3/comments" ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+  esac ;;
+*) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#;
+    std::fs::write(bin.join("gh"), &script).expect("write");
+    std::fs::set_permissions(bin.join("gh"), PermissionsExt::from_mode(0o755)).expect("chmod");
+    IssueWorld { root, bin, fake }
+}
+
+/// `ci-verdict` with the fake `gh` first on `PATH`, no GitHub environment but `envs`, and `TMPDIR`
+/// in the fixture.
+#[cfg(unix)]
+fn issue_run(world: &IssueWorld, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(args).current_dir(&world.root);
+    for name in ["GITHUB_OUTPUT", "GITHUB_REPOSITORY", "BRANCH", "GH_TOKEN", "GITHUB_TOKEN"] {
+        command.env_remove(name);
+    }
+    let path = std::env::join_paths([world.bin.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))))
+        .expect("join");
+    command.env("PATH", path).env("TMPDIR", world.fake.join("tmp"));
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let out = command.output().expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(unix)]
+fn issue_write(world: &IssueWorld, name: &str, text: &str) {
+    std::fs::write(world.fake.join(name), text).expect("write");
+}
+
+#[cfg(unix)]
+fn issue_calls(world: &IssueWorld) -> String {
+    std::fs::read_to_string(world.fake.join("calls")).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn issue_clear_calls(world: &IssueWorld) {
+    let _ = std::fs::remove_file(world.fake.join("calls"));
+}
+
+#[cfg(unix)]
+fn issue_file(world: &IssueWorld, number: &str, name: &str) -> String {
+    std::fs::read_to_string(world.fake.join("issues").join(number).join(name)).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn issue_open(world: &IssueWorld) -> Vec<String> {
+    let mut open: Vec<String> = std::fs::read_dir(world.fake.join("issues"))
+        .expect("issues")
+        .filter_map(|entry| {
+            let dir = entry.expect("entry").path();
+            let state = std::fs::read_to_string(dir.join("state")).unwrap_or_default();
+            (state.trim() == "open").then(|| dir.file_name().expect("name").to_string_lossy().into_owned())
+        })
+        .collect();
+    open.sort_by_key(|n| n.parse::<u64>().unwrap_or_default());
+    open
+}
+
+#[cfg(unix)]
+fn no_issue_writes(calls: &str) {
+    for write in ["issue create", "issue edit", "issue comment", "issue close", "label create"] {
+        assert!(!calls.contains(write), "write `{write}` in calls:\n{calls}");
+    }
+}
+
+/// The API routes and JSON answers of the `explain-issue` fixture: CI (7) red through a cancelled
+/// newest push run, Hosts (8) and Nightly (x) (10) green, no bot comments yet.
+#[cfg(unix)]
+fn issue_setup(world: &IssueWorld) {
+    issue_write(
+        world,
+        "routes",
+        "repos/o/r/actions/workflows?per_page=100 workflows.json\n\
+         repos/o/r/actions/runs/1 run-ci.json\n\
+         repos/o/r/actions/runs/3 run-nightly.json\n\
+         repos/o/r/actions/runs/4 run-nightly.json\n\
+         repos/o/r/actions/workflows/7/runs*event=push* ci-push.json\n\
+         repos/o/r/actions/workflows/7/runs*event=schedule* ci-schedule.json\n\
+         repos/o/r/actions/workflows/8/runs*event=push* hosts-push.json\n\
+         repos/o/r/actions/workflows/8/runs*event=schedule* hosts-schedule.json\n\
+         repos/o/r/actions/workflows/10/runs*event=push* nightly-push.json\n\
+         repos/o/r/actions/workflows/10/runs*event=schedule* nightly-schedule.json\n\
+         repos/o/r/issues/*/comments* comments.json\n",
+    );
+    issue_write(world, "workflows.json", r#"{"workflows":[{"name":"CI","id":7},{"name":"Hosts","id":8},{"name":"Nightly (x)","id":10}]}"#);
+    issue_write(
+        world,
+        "run-ci.json",
+        r#"{"name":"CI","workflow_id":7,"created_at":"2026-12-05T00:00:00Z","html_url":"https://github.com/o/r/actions/runs/1"}"#,
+    );
+    issue_write(
+        world,
+        "run-nightly.json",
+        r#"{"name":"Nightly (x)","workflow_id":10,"created_at":"2026-12-08T00:00:00Z","html_url":"https://github.com/o/r/actions/runs/3"}"#,
+    );
+    issue_write(world, "comments.json", "[]\n");
+    issue_write(world, "ci-schedule.json", r#"{"workflow_runs":[]}"#);
+    issue_write(world, "hosts-schedule.json", r#"{"workflow_runs":[]}"#);
+    issue_write(world, "hosts-push.json", r#"{"workflow_runs":[{"id":2,"conclusion":"success","created_at":"2026-12-06T00:00:00Z"}]}"#);
+    issue_write(world, "nightly-push.json", r#"{"workflow_runs":[]}"#);
+    issue_write(world, "nightly-schedule.json", r#"{"workflow_runs":[]}"#);
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture walks the issue through its life in sequence, rewriting the fake gh answers between runs, as the script's test did"
+)]
+fn explain_issue_keeps_one_issue_up_to_date() {
+    const RED: &str = r#"{"workflow_runs":[{"id":9,"conclusion":"cancelled","created_at":"2026-12-06T00:00:00Z"},{"id":1,"conclusion":"failure","created_at":"2026-12-05T00:00:00Z"},{"id":0,"conclusion":"success","created_at":"2026-12-04T00:00:00Z"}]}"#;
+    const GREEN: &str = r#"{"workflow_runs":[{"id":2,"conclusion":"success","created_at":"2026-12-06T00:00:00Z"}]}"#;
+    const NEWER: &str = r#"{"workflow_runs":[{"id":5,"conclusion":"failure","created_at":"2026-12-07T00:00:00Z"},{"id":1,"conclusion":"failure","created_at":"2026-12-05T00:00:00Z"}]}"#;
+    const STARTUP: &str = r#"{"workflow_runs":[{"id":6,"conclusion":"startup_failure","created_at":"2026-12-07T00:00:00Z"},{"id":1,"conclusion":"failure","created_at":"2026-12-05T00:00:00Z"}]}"#;
+    let world = issue_world("explain_issue_lifecycle");
+    issue_setup(&world);
+    issue_write(&world, "ci-push.json", RED);
+    let reports = [
+        ("r1.md", "## CI is red\nby @someone\n\n<!-- explain-red verdict: CI culprit abc -->\n"),
+        ("r2.md", "## CI is red again\n\n<!-- explain-red verdict: CI culprit abc -->\n"),
+        ("r3.md", "## CI: new\n\n<!-- explain-red verdict: CI outside def -->\n"),
+        ("r4.md", "## CI: fed\n\n<!-- explain-red verdict: CI culprit fed -->\n"),
+        ("r5.md", "## CI: stale\n\n<!-- explain-red verdict: CI culprit old -->\n"),
+        ("r8.md", "## CI: ghi by @someone\n\n<!-- explain-red verdict: CI culprit ghi -->\n"),
+        ("r9.md", "## CI: after a startup failure\n\n<!-- explain-red verdict: CI culprit startup -->\n"),
+        ("r7.md", "## Nightly (x) is red on main: [scheduled run 3]\n\n<!-- explain-red verdict: Nightly (x) culprit abc -->\n"),
+    ];
+    for (name, text) in reports {
+        std::fs::write(world.root.join(name), text).expect("write");
+    }
+    std::fs::write(world.root.join("refused.md"), "\n**explain-red failed**: refused: run 1 is a pull_request\n").expect("write");
+    let path = |name: &str| world.root.join(name).to_str().expect("path").to_owned();
+    let report = |run: &str, name: &str, result: &str, watch: &[&str]| {
+        let file = path(name);
+        let mut args = vec!["explain-issue", "report", run, "--report", &file, "--result", result, "--repo", "o/r"];
+        for name in watch {
+            args.push("--watch");
+            args.push(name);
+        }
+        issue_run(&world, &args, &[])
+    };
+
+    // Greenfield: label creation is attempted (and its failure ignored), the issue opens with the
+    // sanitized report as its body and the red line, and no comment.
+    issue_write(&world, "label-fail", "");
+    let (code, out, err) = report("1", "r1.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Opened #10.\n");
+    let body = issue_file(&world, "10", "body");
+    assert!(body.contains("## CI is red\n"), "{body}");
+    assert!(body.contains("@\u{200b}someone") && !body.contains("@someone"), "{body}");
+    assert!(body.contains("Red on main now: CI. The issue closes when they pass.\n"), "{body}");
+    assert_eq!(issue_file(&world, "10", "comments"), "");
+    let calls = issue_calls(&world);
+    assert!(calls.contains("label create") && calls.contains("issue create"), "{calls}");
+    assert!(std::fs::read_dir(world.fake.join("tmp")).expect("tmp").next().is_none(), "the body file is removed");
+    let _ = std::fs::remove_file(world.fake.join("label-fail"));
+
+    // The same verdict again: the body is edited, no comment.
+    issue_clear_calls(&world);
+    let (code, out, err) = report("1", "r2.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #10; its verdict is already there.\n");
+    assert!(issue_file(&world, "10", "body").contains("CI is red again"));
+    assert!(!issue_calls(&world).contains("issue comment"), "{}", issue_calls(&world));
+
+    // A new verdict: a comment with the report.
+    let (code, out, err) = report("1", "r3.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #10 and commented.\n");
+    assert!(issue_file(&world, "10", "comments").contains("CI: new"));
+
+    // A verdict marker pasted by someone else than the bot does not count as said.
+    issue_write(&world, "comments.json", r#"[{"body":"see <!-- explain-red verdict: CI culprit fed -->","user":{"login":"someone"}}]"#);
+    let (code, out, err) = report("1", "r4.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #10 and commented.\n");
+    assert!(issue_file(&world, "10", "comments").contains("CI: fed"));
+    issue_write(&world, "comments.json", "[]\n");
+
+    // A failed explain job: the ended line joins the body and the comment.
+    let file = path("r8.md");
+    let (code, out, err) = issue_run(
+        &world,
+        &[
+            "explain-issue",
+            "report",
+            "1",
+            "--report",
+            &file,
+            "--result",
+            "failure",
+            "--url",
+            "https://github.com/o/r/actions/runs/99",
+            "--repo",
+            "o/r",
+            "--watch",
+            "CI",
+        ],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #10 and commented.\n");
+    let ended = "The explain-red job ended failure: https://github.com/o/r/actions/runs/99.";
+    assert!(issue_file(&world, "10", "body").contains(ended), "{}", issue_file(&world, "10", "body"));
+    assert!(issue_file(&world, "10", "comments").contains(ended));
+
+    // A newer run that ended another way than failure does not make this report stale.
+    issue_write(&world, "ci-push.json", STARTUP);
+    let (code, out, err) = report("1", "r9.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(!out.contains("stale"), "{out}");
+    assert!(issue_file(&world, "10", "body").contains("after a startup failure"));
+
+    // A newer failed run finished since: stale, no writes.
+    issue_write(&world, "ci-push.json", NEWER);
+    issue_clear_calls(&world);
+    let (code, out, err) = report("1", "r5.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "A newer run of CI on main finished (5): run 1's report is stale, no issue.\n");
+    no_issue_writes(&issue_calls(&world));
+    assert!(!issue_file(&world, "10", "body").contains("CI: stale"));
+
+    // A refused report: not even a read.
+    issue_write(&world, "ci-push.json", RED);
+    issue_clear_calls(&world);
+    let (code, out, err) = report("1", "refused.md", "failure", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "explain-red refused run 1: no issue.\n");
+    assert!(issue_calls(&world).is_empty(), "{}", issue_calls(&world));
+
+    // CI green again while Hosts is red: nothing posted.
+    issue_write(&world, "ci-push.json", GREEN);
+    issue_write(&world, "hosts-push.json", RED);
+    issue_clear_calls(&world);
+    let (code, out, err) = report("1", "r1.md", "success", &["CI", "Hosts"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "CI is not red on main now (red: Hosts): no issue.\n");
+    no_issue_writes(&issue_calls(&world));
+
+    // Close while both are red: the red line is replaced once, then it already says it.
+    issue_write(&world, "ci-push.json", RED);
+    let close = |run: &str, watch: &[&str]| {
+        let mut args = vec!["explain-issue", "close", run, "--repo", "o/r"];
+        for name in watch {
+            args.push("--watch");
+            args.push(name);
+        }
+        issue_run(&world, &args, &[])
+    };
+    let (code, out, err) = close("1", &["CI", "Hosts"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #10: still red: CI,Hosts.\n");
+    let body = issue_file(&world, "10", "body");
+    assert!(body.contains("Red on main now: CI,Hosts. The issue closes when they pass.\n"), "{body}");
+    assert!(!body.contains("Red on main now: CI. The issue closes when they pass.\n"), "{body}");
+    let still = "CI passed on main (https://github.com/o/r/actions/runs/1). Still red: CI,Hosts.";
+    assert!(issue_file(&world, "10", "comments").contains(still));
+    issue_clear_calls(&world);
+    let (code, out, err) = close("1", &["CI", "Hosts"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "#10 already says: CI,Hosts.\n");
+    no_issue_writes(&issue_calls(&world));
+
+    // Close when green: every open issue closes, and then there is none.
+    issue_write(&world, "ci-push.json", GREEN);
+    issue_write(&world, "hosts-push.json", GREEN);
+    let (code, out, err) = close("1", &["CI", "Hosts"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Closed #10.\n");
+    assert_eq!(issue_file(&world, "10", "state").trim(), "closed");
+    assert!(issue_file(&world, "10", "comments").contains("CI passed on main (https://github.com/o/r/actions/runs/1): main is green."));
+    let (code, out, err) = close("1", &["CI", "Hosts"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "No open issue.\n");
+
+    // Two jobs open an issue at once: the older goes on with this report, the newer is closed.
+    issue_write(&world, "ci-push.json", RED);
+    issue_write(&world, "race", "");
+    let (code, out, err) = report("1", "r1.md", "success", &["CI"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Updated #11 and commented.\n");
+    assert_eq!(issue_open(&world), ["11"]);
+    assert!(issue_file(&world, "11", "body").contains("## CI is red"));
+    assert!(issue_file(&world, "11", "comments").contains("## CI is red"));
+    assert_eq!(issue_file(&world, "12", "state").trim(), "closed");
+    assert!(issue_file(&world, "12", "comments").contains("Opened at the same time as #11, which goes on."));
+
+    // A workflow that runs only on a schedule: red schedules post, a green one closes.
+    issue_write(
+        &world,
+        "nightly-schedule.json",
+        r#"{"workflow_runs":[{"id":3,"conclusion":"failure","created_at":"2026-12-08T00:00:00Z"},{"id":2,"conclusion":"success","created_at":"2026-12-07T00:00:00Z"}]}"#,
+    );
+    let (code, out, err) = report("3", "r7.md", "success", &["Nightly (x)"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(
+        issue_file(&world, "11", "body").contains("Red on main now: Nightly (x). The issue closes when they pass.\n"),
+        "{}",
+        issue_file(&world, "11", "body")
+    );
+    assert!(issue_file(&world, "11", "body").contains("scheduled run 3"));
+    issue_write(
+        &world,
+        "nightly-schedule.json",
+        r#"{"workflow_runs":[{"id":4,"conclusion":"success","created_at":"2026-12-09T00:00:00Z"},{"id":3,"conclusion":"failure","created_at":"2026-12-08T00:00:00Z"}]}"#,
+    );
+    let (code, out, err) = close("4", &["Nightly (x)"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert_eq!(out, "Closed #11.\n");
+    assert_eq!(issue_open(&world), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_issue_bad_flags_are_exit_2_and_write_nothing() {
+    let world = issue_world("explain_issue_flags");
+    issue_setup(&world);
+    std::fs::write(world.root.join("r1.md"), "## CI is red\n").expect("write");
+    std::fs::write(world.root.join("empty.md"), "").expect("write");
+    let file = |name: &str| world.root.join(name).to_str().expect("path").to_owned();
+    let (r1, empty, missing) = (file("r1.md"), file("empty.md"), file("nope.md"));
+    for (args, want) in [
+        (vec!["explain-issue", "report", "x", "--report", &r1, "--result", "success", "--repo", "o/r", "--watch", "CI"], "not a run id"),
+        (vec!["explain-issue", "report", "1", "--report", &r1, "--result", "success", "--repo", "o/r"], "--watch"),
+        (vec!["explain-issue", "report", "1", "--report", &r1, "--result", "success", "--watch", "CI"], "--repo ($GITHUB_REPOSITORY)"),
+        (vec!["explain-issue", "report", "1", "--report", &missing, "--result", "success", "--repo", "o/r", "--watch", "CI"], "nope.md"),
+        (vec!["explain-issue", "report", "1", "--report", &empty, "--result", "success", "--repo", "o/r", "--watch", "CI"], "is empty"),
+        (vec!["explain-issue", "close", "x", "--repo", "o/r", "--watch", "CI"], "not a run id"),
+        (vec!["explain-issue", "close", "1", "--repo", "o/r"], "--watch"),
+    ] {
+        issue_clear_calls(&world);
+        let (code, out, err) = issue_run(&world, &args, &[]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+        assert!(issue_calls(&world).is_empty(), "{args:?}: {}", issue_calls(&world));
+    }
+}

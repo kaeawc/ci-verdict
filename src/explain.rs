@@ -221,6 +221,72 @@ pub(crate) fn bisect_mid(lo: isize, hi: isize) -> usize {
     isize::midpoint(lo, hi).cast_unsigned()
 }
 
+/// The report as it goes on the issue: at most 60,000 bytes, cut on a character boundary (the
+/// script's byte cut could split one), every `@` followed by a zero-width space so no mention
+/// reaches anyone, and — when the explain-red job itself did not succeed — a line saying so. The
+/// cap comes before the added line, as in the script, so the line's `@`s are neutralized too.
+pub(crate) fn sanitized_report(report: &str, result: &str, url: Option<&str>) -> String {
+    let mut end = report.len().min(60_000);
+    while !report.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = report[..end].to_owned();
+    if result != "success" {
+        out.push_str(&format!("\nThe explain-red job ended {result}"));
+        if let Some(url) = url.filter(|url| !url.is_empty()) {
+            out.push_str(&format!(": {url}"));
+        }
+        out.push_str(".\n");
+    }
+    out.replace('@', "@\u{200b}")
+}
+
+/// The last verdict marker in a sanitized report, as the script's `grep -o … | tail -n 1` reads
+/// it: from a marker's start to the last ` -->` on its line.
+pub(crate) fn verdict_marker(report: &str) -> Option<String> {
+    let mut found = None;
+    for line in report.lines() {
+        if let Some(start) = line.find("<!-- explain-red verdict: ")
+            && let Some(close) = line[start..].rfind(" -->")
+        {
+            found = Some(line[start..start + close + " -->".len()].to_owned());
+        }
+    }
+    found
+}
+
+/// The line that says what is red now, as the script's `red_line`.
+pub(crate) fn red_line(red: &str) -> String {
+    format!("Red on main now: {red}. The issue closes when they pass.")
+}
+
+/// Whether `marker` is already said: in the issue's previous body (ours, so it counts whoever
+/// put it there), or in a comment by the bot. The caller passes only the bot's comments, so a
+/// marker pasted by anyone else changes nothing. No marker is never already said.
+pub(crate) fn said_contains(prev_body: &str, bot_comments: &[String], marker: &str) -> bool {
+    !marker.is_empty() && (prev_body.contains(marker) || bot_comments.iter().any(|body| body.contains(marker)))
+}
+
+/// One finished run, as `pick_latest` judges it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LatestRun {
+    pub(crate) created_at: String,
+    pub(crate) conclusion: String,
+    pub(crate) id: u64,
+}
+
+/// The newest finished run over one list of runs per event: within each event the first run (in
+/// API order) that `keep` accepts, then across events the greatest by the script's reverse
+/// lexical order on `(created_at, conclusion, id)` — the id compared as the text it was printed
+/// as there, so `9` beats `10`.
+pub(crate) fn pick_latest<F: Fn(&LatestRun) -> bool>(events: &[Vec<LatestRun>], keep: F) -> Option<LatestRun> {
+    events
+        .iter()
+        .filter_map(|runs| runs.iter().find(|run| keep(run)))
+        .max_by_key(|run| (run.created_at.clone(), run.conclusion.clone(), run.id.to_string()))
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +415,80 @@ mod tests {
         assert_eq!(bisect_mid(-1, 3), 1);
         assert_eq!(bisect_mid(1, 3), 2);
         assert_eq!(bisect_mid(0, 1), 0);
+    }
+
+    #[test]
+    fn a_report_is_capped_on_a_char_boundary_with_no_mention_left() {
+        // 59,999 ascii bytes, then a two-byte character straddling the cap: the cap backs off.
+        let mut text = "a".repeat(59_999);
+        text.push('é');
+        text.push_str("tail");
+        let out = sanitized_report(&text, "success", None);
+        assert_eq!(out.len(), 59_999);
+        assert!(out.is_char_boundary(out.len()) && !out.ends_with('é'), "{}", out.len());
+        assert_eq!(sanitized_report("by @someone @@", "success", None), "by @\u{200b}someone @\u{200b}@\u{200b}");
+        assert_eq!(sanitized_report("x", "success", Some("https://example.invalid/runs/1")), "x");
+        assert_eq!(
+            sanitized_report("x", "failure", Some("https://example.invalid/runs/1")),
+            "x\nThe explain-red job ended failure: https://example.invalid/runs/1.\n"
+        );
+        assert_eq!(sanitized_report("x", "cancelled", None), "x\nThe explain-red job ended cancelled.\n");
+        assert_eq!(sanitized_report("x", "failure", Some("")), "x\nThe explain-red job ended failure.\n");
+        // The added line is sanitized too, as the script's whole output was.
+        assert_eq!(
+            sanitized_report("x", "failure", Some("https://example.invalid/@all")),
+            "x\nThe explain-red job ended failure: https://example.invalid/@\u{200b}all.\n"
+        );
+    }
+
+    #[test]
+    fn the_last_verdict_marker_wins_and_there_may_be_none() {
+        assert_eq!(verdict_marker("no marker here"), None);
+        assert_eq!(
+            verdict_marker("<!-- explain-red verdict: CI culprit abc -->"),
+            Some("<!-- explain-red verdict: CI culprit abc -->".into())
+        );
+        let two = "one <!-- explain-red verdict: CI a -->\ntwo <!-- explain-red verdict: CI b -->\n<!-- explain-red verdict: CI c -->\n";
+        assert_eq!(verdict_marker(two), Some("<!-- explain-red verdict: CI c -->".into()));
+        assert_eq!(verdict_marker("<!-- explain-red verdict: CI unclosed"), None);
+    }
+
+    #[test]
+    fn the_red_line_names_what_is_red() {
+        assert_eq!(red_line("CI,Hosts"), "Red on main now: CI,Hosts. The issue closes when they pass.");
+    }
+
+    #[test]
+    fn a_verdict_is_said_only_by_the_body_or_the_bots_comments() {
+        let marker = "<!-- explain-red verdict: CI culprit abc -->";
+        let human = vec![format!("see {marker}")];
+        assert!(said_contains(&format!("body {marker}"), &[], marker));
+        assert!(said_contains("body", &human, marker), "the caller passes only the bot's comments");
+        assert!(!said_contains("body", &human, ""));
+        assert!(!said_contains("body", &human, "<!-- explain-red verdict: CI other -->"));
+    }
+
+    #[test]
+    fn pick_latest_filters_before_the_first_run_of_each_event() {
+        let run =
+            |created_at: &str, conclusion: &str, id: u64| LatestRun { created_at: created_at.into(), conclusion: conclusion.into(), id };
+        let not_ignored = |r: &LatestRun| r.conclusion != "cancelled" && r.conclusion != "skipped";
+        // The cancelled newest push run does not count; the schedule's success is newer than the
+        // push failure that remains.
+        let events = vec![
+            vec![run("2026-12-06T00:00:00Z", "cancelled", 9), run("2026-12-05T00:00:00Z", "failure", 1)],
+            vec![run("2026-12-05T12:00:00Z", "success", 2)],
+        ];
+        assert_eq!(pick_latest(&events, not_ignored), Some(run("2026-12-05T12:00:00Z", "success", 2)));
+        // Only failures count for staleness, so a newer startup failure is passed over.
+        let events = vec![vec![run("2026-12-07T00:00:00Z", "startup_failure", 6), run("2026-12-05T00:00:00Z", "failure", 1)], vec![]];
+        assert_eq!(pick_latest(&events, |r: &LatestRun| r.conclusion == "failure"), Some(run("2026-12-05T00:00:00Z", "failure", 1)));
+        assert_eq!(pick_latest(&[vec![], vec![]], not_ignored), None);
+        // Reverse lexical ``sort -r`` on the printed line: conclusion before id, and the id as
+        // text, so 9 beats 10 at the same moment and conclusion.
+        let events = vec![vec![run("2026-12-05T00:00:00Z", "success", 10)], vec![run("2026-12-05T00:00:00Z", "failure", 9)]];
+        assert_eq!(pick_latest(&events, not_ignored).expect("a run").conclusion, "success");
+        let events = vec![vec![run("2026-12-05T00:00:00Z", "failure", 10)], vec![run("2026-12-05T00:00:00Z", "failure", 9)]];
+        assert_eq!(pick_latest(&events, not_ignored).expect("a run").id, 9);
     }
 }
