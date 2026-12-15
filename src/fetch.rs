@@ -343,6 +343,60 @@ pub(crate) fn workflow_runs(repo: &str, workflow: u64, branch: &str, event: &str
         .collect())
 }
 
+/// The last completed run of `workflow` on `main` with a verdict, other than run `run_id`: its head and conclusion
+/// (`success` or `failure`), or `None` when `gh` can't read it or there is none. Best-effort, like the script's `|| true`:
+/// the caller goes without the range, and the verdict stands.
+pub(crate) fn previous_completed_run(repo: &str, workflow: &str, run_id: u64) -> Option<(String, String)> {
+    let url = format!("repos/{repo}/actions/workflows/{workflow}/runs?branch=main&event=push&status=completed&per_page=20");
+    let asked = format!("the last completed run of {workflow} in {repo}");
+    let text = gh(&["api", &url], &asked).ok()?;
+    let raw: WorkflowRunsJson = serde_json::from_str(&text).ok()?;
+    raw.workflow_runs
+        .into_iter()
+        .find(|run| run.id != run_id && matches!(run.conclusion.as_deref(), Some("success" | "failure")))
+        .map(|run| (run.head_sha, run.conclusion.unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct CompareJson {
+    #[serde(default)]
+    commits: Vec<CompareCommit>,
+}
+
+#[derive(Deserialize)]
+struct CompareCommit {
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    commit: Option<CompareCommitInner>,
+}
+
+#[derive(Deserialize)]
+struct CompareCommitInner {
+    #[serde(default)]
+    message: String,
+}
+
+/// The commits of `base...head` in `repo`, oldest or newest as `gh` lists them: each full sha and its subject (the
+/// first line of its message). Empty when `gh` can't read the compare: best-effort, like the script's `|| true`.
+pub(crate) fn compare_commits(repo: &str, base: &str, head: &str) -> Vec<(String, String)> {
+    let url = format!("repos/{repo}/compare/{base}...{head}");
+    let asked = format!("the commits {base}...{head} in {repo}");
+    let Some(text) = gh(&["api", &url], &asked).ok() else {
+        return Vec::new();
+    };
+    let Ok(raw) = serde_json::from_str::<CompareJson>(&text) else {
+        return Vec::new();
+    };
+    raw.commits
+        .into_iter()
+        .map(|commit| {
+            let subject = commit.commit.map_or_else(String::new, |inner| inner.message.split('\n').next().unwrap_or_default().to_owned());
+            (commit.sha, subject)
+        })
+        .collect()
+}
+
 /// The open issues with `label` in `repo`, oldest first.
 pub(crate) fn open_issues(repo: &str, label: &str) -> anyhow::Result<Vec<u64>> {
     let asked = format!("the open issues labeled {label} in {repo}");

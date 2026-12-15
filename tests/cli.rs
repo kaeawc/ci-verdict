@@ -2542,6 +2542,150 @@ fn explain_issue_keeps_one_issue_up_to_date() {
     assert_eq!(issue_open(&world), Vec::<String>::new());
 }
 
+/// A `gh` answering the two reads `gate` makes on a push, from fixture files.
+#[cfg(unix)]
+struct GateWorld {
+    root: PathBuf,
+    bin: PathBuf,
+    fake: PathBuf,
+}
+
+#[cfg(unix)]
+fn gate_world(name: &str) -> GateWorld {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let root = tmp.join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let fake = tmp.join(format!("{name}_fake"));
+    let _ = std::fs::remove_dir_all(&fake);
+    let bin = fake.join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    std::fs::write(root.join("needs.json"), r#"{"lint":{"result":"success"},"rust":{"result":"failure"},"deny":{"result":"skipped"}}"#)
+        .expect("write");
+    let mut script = format!("#!/bin/sh\ndir='{}'\necho \"$*\" >> \"$dir/calls\"\n", fake.display());
+    script += r#"if [ -e "$dir/gh-fail" ]; then echo "fake gh: no" >&2; exit 1; fi
+case "$*" in
+*"/actions/workflows/"*"/runs"*) cat "$dir/prev.json" ;;
+*"/compare/"*) cat "$dir/compare.json" ;;
+*) echo "fake gh: unexpected $*" >&2; exit 1 ;;
+esac
+"#;
+    std::fs::write(bin.join("gh"), &script).expect("write");
+    std::fs::set_permissions(bin.join("gh"), PermissionsExt::from_mode(0o755)).expect("chmod");
+    GateWorld { root, bin, fake }
+}
+
+#[cfg(unix)]
+fn gate_run(world: &GateWorld, args: &[&str], envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(args).current_dir(&world.root).env_remove("GITHUB_OUTPUT");
+    for name in
+        ["NEEDS", "EVENT", "WORKFLOW", "REPO", "SHA", "RUN_ID", "GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_STEP_SUMMARY"]
+    {
+        command.env_remove(name);
+    }
+    let path = std::env::join_paths([world.bin.clone()].into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))))
+        .expect("join");
+    command.env("PATH", path);
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let out = command.output().expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_is_the_required_check_without_a_plan() {
+    let world = gate_world("gate_range");
+    let (prev, sha) = ("1".repeat(40), "2".repeat(40));
+    let commits = format!(
+        r#"{{"commits":[{{"sha":"{}","commit":{{"message":"third merge\n\nbody"}}}},{{"sha":"{}","commit":{{"message":"second merge"}}}}]}}"#,
+        "3".repeat(40),
+        sha
+    );
+    std::fs::write(world.fake.join("compare.json"), &commits).expect("write");
+    let prev_json = |conclusion: &str| {
+        format!(
+            r#"{{"workflow_runs":[{{"id":999,"head_sha":"{sha}","conclusion":"success"}},{{"id":998,"head_sha":"{prev}","conclusion":"{conclusion}"}}]}}"#
+        )
+    };
+    std::fs::write(world.fake.join("prev.json"), prev_json("success")).expect("write");
+
+    // Prev green, this red: the range, the bisect block, and the error line.
+    let args = ["gate", "--needs", "needs.json", "--event", "push", "--repo", "o/r", "--sha", &sha, "--run", "999"];
+    let (code, out, err) = gate_run(&world, &args, &[]);
+    let want = "## ci: red at 222222222\n\nFailed: rust\n\nSkipped: deny\n\nCovers 2 merge(s) since 111111111 (green):\n\n- `333333333` third merge\n- `222222222` second merge\n\nMain turned red in this range. Bisect one job at one commit:\n\n```bash\ngh workflow run ci.yml -f job=rust -f ref=<full sha>\n```\n::error title=main is red::ci red at 222222222; 2 merge(s) since 111111111 (green). Failed: rust\n";
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(1), want, ""), "prev green to red");
+
+    // Prev already red: the range and the error line, but no bisect block.
+    std::fs::write(world.fake.join("prev.json"), prev_json("failure")).expect("write");
+    let (code, out, _) = gate_run(&world, &args, &[]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("Covers 2 merge(s) since 111111111 (red):") && !out.contains("Bisect one job"), "{out}");
+    assert!(out.contains("::error title=main is red::ci red at 222222222; 2 merge(s) since 111111111 (red). Failed: rust\n"), "{out}");
+
+    // The summary goes to the file `$GITHUB_STEP_SUMMARY` names, appended; stdout keeps the error line only.
+    let summary = world.root.join("summary.md");
+    std::fs::write(&summary, "earlier\n").expect("write");
+    let (code, out, _) = gate_run(&world, &args, &[("GITHUB_STEP_SUMMARY", summary.to_str().expect("path"))]);
+    assert_eq!(code, Some(1));
+    assert_eq!(out, "::error title=main is red::ci red at 222222222; 2 merge(s) since 111111111 (red). Failed: rust\n");
+    let in_file = std::fs::read_to_string(&summary).expect("read");
+    assert!(
+        in_file.starts_with("earlier\n## ci: red at 222222222\n\nFailed: rust\n") && in_file.contains("Covers 2 merge(s)"),
+        "{in_file}"
+    );
+
+    // Not a push: no range, and `gh` is not asked.
+    let _ = std::fs::remove_file(world.fake.join("calls"));
+    let (code, out, _) = gate_run(
+        &world,
+        &["gate", "--needs", "needs.json", "--event", "pull_request", "--repo", "o/r", "--sha", &sha, "--run", "999"],
+        &[],
+    );
+    assert_eq!((code, out.as_str()), (Some(1), "## ci: red at 222222222\n\nFailed: rust\n\nSkipped: deny\n"));
+    assert!(!world.fake.join("calls").exists(), "gh is not asked off a push");
+
+    // A `gh` failure skips the range silently, and the verdict stands; the env names are accepted too.
+    std::fs::write(world.fake.join("gh-fail"), "").expect("write");
+    let needs = std::fs::read_to_string(world.root.join("needs.json")).expect("read");
+    let (code, out, err) = gate_run(
+        &world,
+        &["gate"],
+        &[("NEEDS", &needs), ("EVENT", "push"), ("WORKFLOW", "ci.yml"), ("REPO", "o/r"), ("SHA", &sha), ("RUN_ID", "999")],
+    );
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(1), "## ci: red at 222222222\n\nFailed: rust\n\nSkipped: deny\n", ""));
+    let _ = std::fs::remove_file(world.fake.join("gh-fail"));
+
+    // A dispatch that ran nothing is red before the summary head.
+    std::fs::write(world.root.join("skipped.json"), r#"{"b":{"result":"skipped"},"a":{"result":"skipped"}}"#).expect("write");
+    let (code, out, _) = gate_run(&world, &["gate", "--needs", "skipped.json", "--event", "workflow_dispatch", "--sha", &sha], &[]);
+    assert_eq!(
+        (code, out.as_str()),
+        (Some(1), "::error title=nothing ran::no job matched the requested names\n## ci: red at 222222222\n\nSkipped: b a\n")
+    );
+
+    // `-` reads the needs from stdin, and a flag beats the environment.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(["gate", "--needs", "-", "--event", "pull_request", "--sha", &sha]).current_dir(&world.root).env("SHA", &prev);
+    for name in ["GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "NEEDS", "EVENT", "WORKFLOW", "REPO", "RUN_ID", "GITHUB_SHA", "GITHUB_RUN_ID"] {
+        command.env_remove(name);
+    }
+    let pipe = std::process::Stdio::piped;
+    let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), br#"{"a":{"result":"success"}}"#).expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()), (Some(0), "## ci: green at 222222222\n".to_owned()));
+
+    // What cannot be read is exit 2, never a verdict.
+    std::fs::write(world.root.join("bad.json"), "not json").expect("write");
+    assert_eq!(gate_run(&world, &["gate", "--needs", "bad.json"], &[]).0, Some(2));
+    assert_eq!(gate_run(&world, &["gate"], &[]).0, Some(2));
+    assert_eq!(gate_run(&world, &["gate", "--needs", "gone.json"], &[]).0, Some(2));
+}
+
 #[cfg(unix)]
 #[test]
 fn explain_issue_bad_flags_are_exit_2_and_write_nothing() {

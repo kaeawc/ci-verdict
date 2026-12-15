@@ -11,6 +11,7 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/plan.rs`: the config and the plan for a list of changed paths, and for what the changed files contain
   (`contains`). No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
+- `src/gate.rs`: the plan-less required check against GitHub's `needs` (the command's own, driven by `main.rs` with the inputs and the push range from `src/fetch.rs`).
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged

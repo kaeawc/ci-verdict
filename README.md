@@ -150,6 +150,26 @@ skipped is red, so a typo in a job's condition can't pass as green. A job the pl
 green when it succeeded or was skipped, such as a bookkeeping job, or one with an `if:` of its own. Whatever the plan says, a
 job that failed or was cancelled is red.
 
+`gate` is the plan-less version of that check, the drop-in for the script a workflow's one required job runs instead:
+red if any job it needs failed or was cancelled, or if a `*_dispatch` ran no job at all (every job skipped, or none —
+a misspelled name, or a job that only runs on a pull request). A skipped job is otherwise fine, for a dispatch that
+ran a subset or a pull-request-only job on main. That is the deliberate difference from `result`, which judges
+against a plan and is red for a planned job that skipped; `gate` has no plan to judge against.
+
+```bash
+ci-verdict gate --needs needs.json --event push --repo o/r --sha <sha> --run <run id>
+```
+
+Every flag defaults to the environment the script read: `--needs` to `$NEEDS` parsed as JSON (`-` reads stdin),
+`--event` to `$EVENT`, `--workflow` to `$WORKFLOW` (else `ci.yml`), `--repo` to `$REPO` then `$GITHUB_REPOSITORY`,
+`--sha` to `$SHA` then `$GITHUB_SHA`, and `--run` to `$RUN_ID` then `$GITHUB_RUN_ID` (one that doesn't parse simply
+skips the range below). The summary — `## <workflow>: <green|red> at <sha>`, with the failed and the skipped jobs —
+goes to the file `$GITHUB_STEP_SUMMARY` names when it is set, and to stdout otherwise; the `::error` lines always go
+to stdout. On a `push` it also reports, best-effort and without changing the verdict when `gh` can't read it, the
+merges since the last completed run of this workflow on `main` with a success or a failure, and when main turned red
+in that range, the `gh workflow run` command that reruns each failed job at one commit. Missing repo, sha or run
+only skip that range. Exit 1 is red, 0 green, and 2 when `needs` can't be read or parsed.
+
 `workflows` checks that a required check always reports. It reads every `.yml` and `.yaml` workflow in
 `.github/workflows` (give `--dir` for another directory), parses each as YAML, and for every workflow with a
 job posting a required check — the job's `name:` if set, else its id, for each `--required` name (repeatable,
@@ -327,8 +347,8 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 | Code | Meaning |
 | --- | --- |
 | 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
-| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`) |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, or an unreadable or empty report. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that ran nothing |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 
