@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependencies at the same time, in place of a checkout and two caches.
-      - uses: tinkworks/ci-setup@8ce5b2eabbefc963f45377bf8befe4baad3a087a # v0.3.8
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         id: setup
         continue-on-error: true
         with:
@@ -134,7 +134,7 @@ jobs:
       # Nothing here compiles, so the runner's own cargo will do, and nothing is downloaded.
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: tinkworks/ci-setup@8ce5b2eabbefc963f45377bf8befe4baad3a087a # v0.3.8
+      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
