@@ -3,6 +3,7 @@
 mod crates;
 mod explain;
 mod fetch;
+mod gate;
 mod prs;
 mod red;
 mod workflows;
@@ -60,6 +61,29 @@ enum Cmd {
         /// GitHub's `toJSON(needs)`, in a file.
         #[arg(long)]
         needs: PathBuf,
+    },
+    /// The one required check of a workflow, without a plan: red if a job it needs failed or was cancelled, or if a
+    /// dispatch ran no job. Unlike `result`, a skipped job is fine here.
+    Gate {
+        /// GitHub's `toJSON(needs)`, in a file, or `-` for stdin. Defaults to `$NEEDS`, parsed as JSON.
+        #[arg(long, value_name = "FILE")]
+        needs: Option<PathBuf>,
+        /// The event. Defaults to `$EVENT`.
+        #[arg(long)]
+        event: Option<String>,
+        /// The workflow file name, e.g. `ci.yml`. Defaults to `$WORKFLOW`, else `ci.yml`.
+        #[arg(long)]
+        workflow: Option<String>,
+        /// OWNER/REPO. Defaults to `$REPO`, else `$GITHUB_REPOSITORY`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The commit the run is for. Defaults to `$SHA`, else `$GITHUB_SHA`.
+        #[arg(long)]
+        sha: Option<String>,
+        /// The id of this run. Defaults to `$RUN_ID`, else `$GITHUB_RUN_ID`. One that isn't a number just skips the
+        /// range a push reports.
+        #[arg(long = "run", value_name = "ID")]
+        run: Option<String>,
     },
     /// Whether a required check always reports, in every workflow in a directory.
     Workflows {
@@ -203,6 +227,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per subcommand, each handing its flags to a function below")]
 fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     match command {
         Cmd::Plan { base, head, paths, each, all, config, check } => {
@@ -287,6 +312,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             print!("{}", verdict.summary);
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
+        Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
         Cmd::Workflows { dir, required, outside } => workflows(&dir, required, &outside),
         Cmd::Main { fetch, base, head, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
@@ -365,6 +391,123 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
         }
     }
     Ok(if red { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// A flag's value, or the first environment variable that is set and not empty.
+fn gate_value(flag: Option<String>, envs: &[&str]) -> Option<String> {
+    flag.filter(|value| !value.is_empty())
+        .or_else(|| envs.iter().find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty())))
+}
+
+/// `gate`: the verdict of `gate::verdict`, its head and, on a push, the range it covers, to `$GITHUB_STEP_SUMMARY`
+/// when that names a file and to stdout otherwise. The range is best-effort: without a repo, a sha and a run id that
+/// parses, or when `gh` can't read what it asks for, there is none, and the verdict stands. What `needs` can't be
+/// read or parsed is an error (exit 2).
+fn gate_cmd(
+    needs: Option<PathBuf>,
+    event: Option<String>,
+    workflow: Option<String>,
+    repo: Option<String>,
+    sha: Option<String>,
+    run: Option<String>,
+) -> anyhow::Result<ExitCode> {
+    let (text, asked) = match &needs {
+        Some(path) if path == Path::new("-") => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text).context("read stdin")?;
+            (text, "--needs -".to_owned())
+        }
+        Some(path) => (std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?, format!("{}", path.display())),
+        None => (
+            gate_value(None, &["NEEDS"]).context("missing --needs ($NEEDS): give a file or set the environment variable")?,
+            "--needs ($NEEDS)".to_owned(),
+        ),
+    };
+    let needs: gate::Needs = serde_json::from_str(&text).with_context(|| format!("{asked} isn't GitHub's toJSON(needs)"))?;
+    let event = gate_value(event, &["EVENT"]).unwrap_or_default();
+    let workflow = gate_value(workflow, &["WORKFLOW"]).unwrap_or_else(|| "ci.yml".to_owned());
+    let repo = gate_value(repo, &["REPO", "GITHUB_REPOSITORY"]);
+    let sha = gate_value(sha, &["SHA", "GITHUB_SHA"]).unwrap_or_default();
+    let run_id = gate_value(run, &["RUN_ID", "GITHUB_RUN_ID"]).and_then(|text| text.trim().parse::<u64>().ok());
+
+    let verdict = gate::verdict(&needs, &event, &workflow, &sha);
+    if verdict.nothing_ran {
+        println!("::error title=nothing ran::no job matched the requested names");
+    }
+    let dest = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()).map(PathBuf::from);
+    append_summary(&verdict.summary, dest.as_deref())?;
+    if let Some((range, error)) = gate_range(&verdict, &event, &workflow, repo.as_deref(), &sha, run_id) {
+        append_summary(&range, dest.as_deref())?;
+        if let Some(error) = error {
+            println!("{error}");
+        }
+    }
+    Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+/// Appends `text` to the summary file `dest` names, or prints it when there is none: the script's destination rule.
+fn append_summary(text: &str, dest: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(path) = dest {
+        let mut out =
+            std::fs::OpenOptions::new().append(true).create(true).open(path).with_context(|| format!("append to {}", path.display()))?;
+        out.write_all(text.as_bytes()).with_context(|| format!("append to {}", path.display()))
+    } else {
+        print!("{text}");
+        Ok(())
+    }
+}
+
+/// The range a push covers, and the error line for it when this run is red: the previous completed run of this
+/// workflow on `main`, and the commits since it. `None` — silently, as the script's `|| true` — when any of the
+/// repo, the sha and the run id is missing, when there is no such run, or when it is this run's own commit.
+fn gate_range(
+    verdict: &gate::Verdict,
+    event: &str,
+    workflow: &str,
+    repo: Option<&str>,
+    sha: &str,
+    run_id: Option<u64>,
+) -> Option<(String, Option<String>)> {
+    if event != "push" {
+        return None;
+    }
+    let (repo, run_id) = (repo.filter(|repo| !repo.is_empty())?, run_id?);
+    if sha.is_empty() {
+        return None;
+    }
+    let (prev_sha, prev_conclusion) = fetch::previous_completed_run(repo, workflow, run_id)?;
+    if prev_sha.is_empty() || prev_sha == sha {
+        return None;
+    }
+    let commits = fetch::compare_commits(repo, &prev_sha, sha);
+    let prev_state = if prev_conclusion == "success" { "green" } else { "red" };
+    let mut range = format!("\nCovers {} merge(s) since {} ({prev_state}):\n\n", commits.len(), escaped(&gate::short(&prev_sha)));
+    if commits.is_empty() {
+        range.push('\n');
+    } else {
+        for (commit, subject) in &commits {
+            range += &format!("- `{}` {}\n", escaped(&gate::short(commit)), escaped(subject));
+        }
+    }
+    if !verdict.green && prev_state == "green" {
+        range += "\nMain turned red in this range. Bisect one job at one commit:\n\n```bash\n";
+        for job in &verdict.failed {
+            range += &format!("gh workflow run {} -f job={} -f ref=<full sha>\n", escaped(workflow), escaped(job));
+        }
+        range += "```\n";
+    }
+    let error = (!verdict.green).then(|| {
+        let stem = workflow.strip_suffix(".yml").unwrap_or(workflow);
+        format!(
+            "::error title=main is red::{} red at {}; {} merge(s) since {} ({prev_state}). Failed: {}",
+            escaped(stem),
+            escaped(&gate::short(sha)),
+            commits.len(),
+            escaped(&gate::short(&prev_sha)),
+            verdict.failed.iter().map(|job| escaped(job)).collect::<Vec<_>>().join(" ")
+        )
+    });
+    Some((range, error))
 }
 
 /// The report for `logs` over the merges after `base` up to `head` in `dir`, as Markdown.
