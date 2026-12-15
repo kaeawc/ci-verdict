@@ -17,6 +17,9 @@ Decides which CI checks a change needs, and whether they all passed.
   in. The token goes through the environment, never an argument.
 - `src/workflows.rs`: whether a required check always reports, parsed as YAML, and which jobs an edit to a workflow
   touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an error.
+- `src/explain.rs`: the pure pieces of `explain` — the rerun command for a failed job, the excerpt, how a rerun at a
+  commit is judged, and whether a job may be rerun with the environment its workflow gives it, from the config's
+  `replay` table. `src/main.rs` drives it with `gh`, a clone and a work tree.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an

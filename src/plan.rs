@@ -28,8 +28,28 @@ pub struct Settings {
     /// workflow change to the jobs whose blocks it touches.
     #[serde(default)]
     pub workflow_readers: Vec<String>,
-    /// The checks by name.
+    /// Jobs the `explain` command may rerun, and the job-level `env:` their workflow may set.
+    /// [`Config::plan`] and [`Config::plan_with_contents`] ignore it.
+    #[serde(default)]
+    pub replay: Vec<ReplaySettings>,
+    /// The checks by name. Empty until [`Config::new`] refuses a config with none, so a config
+    /// naming only a `replay` table can still be read and validated on its own.
+    #[serde(default)]
     pub check: BTreeMap<String, CheckSettings>,
+}
+
+/// One job `explain` may rerun: `<workflow-file-stem>/<job-id>`, such as `ci/test`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaySettings {
+    /// `<workflow-file-stem>/<job-id>`, such as `ci/test`.
+    pub job: String,
+    /// Job-level `env:` keys copied into the rerun, when their value is a plain literal.
+    #[serde(default)]
+    pub copy: Vec<String>,
+    /// Job-level `env:` keys the rerun may leave out.
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 /// When a check runs: always, or for the paths and crates it names, or for what a changed file contains.
@@ -61,6 +81,55 @@ impl Settings {
     /// Reads them from TOML, as in a `ci-verdict.toml`.
     pub fn parse(text: &str) -> Result<Self, Error> {
         toml::from_str(text).map_err(|e| Error(e.to_string()))
+    }
+
+    /// Refuses a `replay` entry with an empty or repeated `job`, and settings of more than
+    /// 1000 entries or 64 kB of entries, `replay` entries counted. Unlike
+    /// [`Config::new`] this asks for no checks, so it can judge the `replay` table of a config
+    /// on its own, as `explain` does.
+    pub fn validate(&self) -> Result<(), Error> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for entry in &self.replay {
+            if entry.job.is_empty() {
+                return Err(Error("a `replay` entry has an empty `job`".into()));
+            }
+            if !seen.insert(entry.job.as_str()) {
+                return Err(Error(format!("`replay` job `{}` is given twice", entry.job)));
+            }
+        }
+        let (mut count, mut size) = (0_usize, 0_usize);
+        let mut add = |text: &String| {
+            count += 1;
+            size += text.len();
+        };
+        for text in &self.full {
+            add(text);
+        }
+        for text in &self.nothing {
+            add(text);
+        }
+        for (name, check) in &self.check {
+            add(name);
+            for text in check.paths.iter().chain(&check.crates).chain(&check.contains) {
+                add(text);
+            }
+        }
+        for text in &self.workflow_readers {
+            add(text);
+        }
+        for entry in &self.replay {
+            add(&entry.job);
+            for text in entry.copy.iter().chain(&entry.ignore) {
+                add(text);
+            }
+        }
+        if count > MAX_ENTRIES {
+            return Err(Error(format!("more than {MAX_ENTRIES} checks, patterns, crates and replay entries")));
+        }
+        if size > MAX_CONFIG {
+            return Err(Error(format!("the patterns and names have more than {MAX_CONFIG} bytes")));
+        }
+        Ok(())
     }
 }
 
@@ -106,6 +175,7 @@ pub struct Config {
     checks: BTreeMap<String, bool>,
     /// The substrings each check also looks for, by its place in the list.
     contains: Vec<Vec<String>>,
+    replay: Vec<ReplaySettings>,
 }
 
 /// What each check has to do.
@@ -178,7 +248,20 @@ impl Config {
             checks.insert(name, c.always);
         }
         let globs = Globs::new(all.iter().map(|(pattern, _)| pattern))?;
-        Ok(Self { globs, uses: all.into_iter().map(|(_, to)| to).collect(), folders, strict: settings.strict, checks, contains })
+        Ok(Self {
+            globs,
+            uses: all.into_iter().map(|(_, to)| to).collect(),
+            folders,
+            strict: settings.strict,
+            checks,
+            contains,
+            replay: settings.replay,
+        })
+    }
+
+    /// The jobs `explain` may rerun, as the config named them.
+    pub fn replay(&self) -> &[ReplaySettings] {
+        &self.replay
     }
 
     /// The names of the checks, sorted.
@@ -326,17 +409,7 @@ fn limit(settings: &Settings) -> Result<(), Error> {
     if settings.check.is_empty() {
         return Err(Error("no checks".into()));
     }
-    let checks = settings.check.values();
-    let lists = || [&settings.full, &settings.nothing].into_iter().chain(checks.clone().flat_map(|c| [&c.paths, &c.crates, &c.contains]));
-    let texts = || lists().flatten().chain(settings.check.keys()).chain(settings.workflow_readers.iter());
-    if texts().count() > MAX_ENTRIES {
-        return Err(Error(format!("more than {MAX_ENTRIES} checks, patterns and crates")));
-    }
-    let size = texts().map(String::len).sum::<usize>();
-    if size > MAX_CONFIG {
-        return Err(Error(format!("the patterns and names have more than {MAX_CONFIG} bytes")));
-    }
-    Ok(())
+    settings.validate()
 }
 
 #[cfg(test)]
@@ -460,5 +533,35 @@ mod tests {
         assert!(plan.checks["typos"].run);
         assert!(!plan.checks["rust"].run);
         assert!(plan.checks.values().all(|c| c.why == "only src/a.rs changed, outside job a's block"), "{plan:?}");
+    }
+
+    #[test]
+    fn replay_entries_are_validated_counted_and_ignored_by_plan() {
+        let text = format!("{CONFIG}\n[[replay]]\njob = 'ci/test'\ncopy = ['PBT_SEED']\nignore = ['EVENT']\n");
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.replay().len(), 1);
+        assert_eq!(config.replay()[0].job, "ci/test");
+        assert_eq!(config.replay()[0].copy, ["PBT_SEED"]);
+        assert!(config.plan(&["README.md".to_owned()]).checks["typos"].run);
+        for bad in [
+            "[[replay]]\njob = ''\n",
+            "[[replay]]\njob = 'ci/test'\n[[replay]]\njob = 'ci/test'\n",
+            "[[replay]]\ncopy = ['X']\n",
+            "[[replay]]\njob = 'ci/test'\nunknown = []\n",
+        ] {
+            assert!(Config::parse(&format!("{CONFIG}{bad}")).is_err(), "{bad:?}");
+        }
+        assert!(Settings::parse("[[replay]]\njob = ''\n").unwrap().validate().is_err());
+        // `explain` judges the table on its own, with no checks to validate against crates.
+        let alone = Settings::parse("[[replay]]\njob = 'ci/test'\n").unwrap();
+        assert!(alone.validate().is_ok());
+        assert!(Settings::parse("[[replay]]\njob = ''\n").unwrap().validate().is_err());
+        // Replay entries count towards the entry limit, like checks and patterns.
+        let many = (0..1001).fold(String::new(), |mut text, i| {
+            text.push_str(&format!("[[replay]]\njob = 'ci/j{i}'\n"));
+            text
+        });
+        let err = Config::parse(&format!("{CONFIG}{many}")).expect_err("too many entries");
+        assert!(err.to_string().contains("more than 1000"), "{err}");
     }
 }

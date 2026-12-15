@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, ensure};
+use serde::Deserialize;
 
 use crate::prs::Pr;
 
@@ -71,6 +72,213 @@ pub(crate) fn green_pushes(repo: &str, workflow: &str, branch: &str) -> anyhow::
     Ok(text.lines().map(str::trim).filter(|sha| !sha.is_empty()).map(str::to_owned).collect())
 }
 
+/// A run of a workflow, as `explain` needs it.
+pub(crate) struct Run {
+    pub(crate) name: String,
+    pub(crate) workflow_id: u64,
+    pub(crate) head_sha: String,
+    pub(crate) created_at: String,
+    pub(crate) head_branch: String,
+    pub(crate) path: String,
+    pub(crate) event: String,
+    pub(crate) head_repository: String,
+}
+
+#[derive(Deserialize)]
+struct RunJson {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    workflow_id: u64,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    head_branch: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    head_repository: Option<HeadRepository>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepository {
+    #[serde(default)]
+    full_name: String,
+}
+
+/// The run `run` in `repo`.
+pub(crate) fn run(repo: &str, run: u64) -> anyhow::Result<Run> {
+    let url = format!("repos/{repo}/actions/runs/{run}");
+    let asked = format!("run {run} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: RunJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(Run {
+        name: raw.name,
+        workflow_id: raw.workflow_id,
+        head_sha: raw.head_sha,
+        created_at: raw.created_at,
+        head_branch: raw.head_branch,
+        path: raw.path,
+        event: raw.event,
+        head_repository: raw.head_repository.map_or_default(|head| head.full_name),
+    })
+}
+
+/// A job of a run, with the labels it ran on and the steps it took.
+pub(crate) struct RunJob {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) conclusion: Option<String>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) steps: Vec<RunStep>,
+}
+
+/// A step of a job.
+pub(crate) struct RunStep {
+    pub(crate) name: String,
+    pub(crate) conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct JobsJson {
+    #[serde(default)]
+    jobs: Vec<RunJobJson>,
+}
+
+#[derive(Deserialize)]
+struct RunJobJson {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    steps: Vec<RunStepJson>,
+}
+
+#[derive(Deserialize)]
+struct RunStepJson {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+/// The jobs of run `run` in `repo`, as the run last reported them. One page, like the script's
+/// read: a run with more than 100 jobs is beyond what `explain` is for.
+pub(crate) fn run_jobs(repo: &str, run: u64) -> anyhow::Result<Vec<RunJob>> {
+    let url = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100&filter=latest");
+    let asked = format!("the jobs of run {run} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: JobsJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw
+        .jobs
+        .into_iter()
+        .map(|job| RunJob {
+            id: job.id,
+            name: job.name,
+            conclusion: job.conclusion,
+            labels: job.labels,
+            steps: job.steps.into_iter().map(|step| RunStep { name: step.name, conclusion: step.conclusion }).collect(),
+        })
+        .collect())
+}
+
+/// A successful run of a workflow, before a moment.
+pub(crate) struct GreenRun {
+    pub(crate) id: u64,
+    pub(crate) head_sha: String,
+    pub(crate) created_at: String,
+}
+
+/// The successful runs of workflow `workflow` on `branch` for `event`, created before `before`.
+pub(crate) fn green_runs(repo: &str, workflow: u64, branch: &str, event: &str, before: &str) -> anyhow::Result<Vec<GreenRun>> {
+    let url = format!(
+        "repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&event={event}&status=success&created=%3C{before}&per_page=100"
+    );
+    let asked = format!("the successful {event} runs of workflow {workflow} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: WorkflowRunsJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw.workflow_runs.into_iter().map(|run| GreenRun { id: run.id, head_sha: run.head_sha, created_at: run.created_at }).collect())
+}
+
+#[derive(Deserialize)]
+struct WorkflowRunsJson {
+    #[serde(default)]
+    workflow_runs: Vec<WorkflowRunJson>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowRunJson {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+/// A pull request a commit came from.
+pub(crate) struct Pull {
+    pub(crate) number: u64,
+    pub(crate) head_sha: String,
+}
+
+#[derive(Deserialize)]
+struct PullJson {
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    head: Option<PullHead>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    #[serde(default)]
+    sha: String,
+}
+
+/// The pull requests `sha` in `repo` is the merge of.
+pub(crate) fn pulls_for_commit(repo: &str, sha: &str) -> anyhow::Result<Vec<Pull>> {
+    let url = format!("repos/{repo}/commits/{sha}/pulls");
+    let asked = format!("the pull requests of {sha} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: Vec<PullJson> = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw.into_iter().map(|pull| Pull { number: pull.number, head_sha: pull.head.map_or_default(|head| head.sha) }).collect())
+}
+
+/// The latest run of each workflow at a commit, as `explain` looks for a pull request's own run.
+pub(crate) struct HeadRun {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) event: String,
+    pub(crate) created_at: String,
+}
+
+/// The runs in `repo` whose head is `sha`.
+pub(crate) fn runs_by_head_sha(repo: &str, sha: &str) -> anyhow::Result<Vec<HeadRun>> {
+    let url = format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100");
+    let asked = format!("the runs at {sha} in {repo}");
+    let text = gh(&["api", &url], &asked)?;
+    let raw: WorkflowRunsJson = serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    Ok(raw
+        .workflow_runs
+        .into_iter()
+        .map(|run| HeadRun { id: run.id, name: run.name, event: run.event, created_at: run.created_at })
+        .collect())
+}
+
 /// The merged pull requests into `branch`, as `gh pr list --json number,mergeCommit,statusCheckRollup` describes them.
 pub(crate) fn merged_prs(repo: &str, branch: &str) -> anyhow::Result<Vec<Pr>> {
     const FIELDS: &str = "number,mergeCommit,statusCheckRollup";
@@ -105,6 +313,11 @@ impl Clone {
     /// The clone itself, a bare repository.
     pub(crate) fn repo(&self) -> PathBuf {
         self.dir.join("repo")
+    }
+
+    /// Where a work tree added from the clone goes; removed with it.
+    pub(crate) fn worktree(&self) -> PathBuf {
+        self.dir.join("tree")
     }
 }
 
