@@ -26,6 +26,8 @@
 //! [`Config::new`] refuses a config of more than 64 kB or 1000 entries, and [`Config::plan`] runs every check for a change that
 //! takes more than 10 million steps. On an Apple M3 Max each of the two is at most
 //! about 40 ms of CPU (2026-12-13). Neither keeps a cache, so memory stays at tens of megabytes.
+//! A check's `contains` substrings count towards the config limits, and [`Config::plan_with_contents`]
+//! searches the text its `read` gives, so a caller reading files should bound what it gives.
 //! Before parsing TOML, limit its size.
 //!
 //! [`Check::why`] holds a path from the change, cut if it is long. It can hold a newline or markup, so escape it before you

@@ -128,6 +128,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let mut crates = Crates { config: &path, head: head.as_deref(), read: None };
             // Without a change to judge, no crate needs to be found, and they are anywhere.
             let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
+            let workflow_readers = settings.workflow_readers.clone();
             let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
@@ -157,22 +158,37 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                         all_covered(&uncovered(change.still_there()?))?;
                     }
                 }
+                // A workflow change is an input only of the jobs whose blocks it touches, when this job is
+                // one of that workflow's jobs and doesn't read workflow files itself. The strict checks
+                // above ran on the unscoped list, so scoping can't hide a file without a rule.
+                let (scoped, scoped_out, scoped_job) = match &change {
+                    Change::Commits(base, head) => scope_workflow(&changed, base, head, &workflow_readers),
+                    Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
+                };
+                let only_scoped_out = |paths: &[String]| {
+                    format!("only {} changed, outside job {}'s block and the blocks it needs: not its input", paths.join(", "), scoped_job)
+                };
                 // A change that narrows the config must not be judged by the narrowed one.
+                let read = file_reader(work_tree().ok().flatten());
                 let plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
-                    None => config.plan(changed),
+                    None => config.plan_with_contents(changed, &read),
                 };
                 if each {
                     ensure!(!changed.is_empty(), "--each: no changed files");
                     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
                     for path in &changed {
-                        serde_json::to_writer(&mut out, &PlanFor { path, plan: plan(std::slice::from_ref(path)) })?;
+                        let plan = match scoped_out.iter().find(|p| *p == path) {
+                            Some(p) => config.only_always(&only_scoped_out(std::slice::from_ref(p))),
+                            None => plan(std::slice::from_ref(path)),
+                        };
+                        serde_json::to_writer(&mut out, &PlanFor { path, plan })?;
                         writeln!(out)?;
                     }
                     out.flush()?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                plan(&changed)
+                if scoped.is_empty() && !scoped_out.is_empty() { config.only_always(&only_scoped_out(&scoped_out)) } else { plan(&scoped) }
             };
             if check.is_empty() {
                 println!("{}", serde_json::to_string(&plan)?);
@@ -663,6 +679,100 @@ fn read_log(arg: &str) -> anyhow::Result<red::Log> {
         .with_context(|| format!("--log {arg}: expected JOB=FILE"))?;
     let text = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
     Ok(red::Log { job: job.to_owned(), file: file.to_owned(), text })
+}
+
+/// `changed` without the workflow files that are not inputs of the job asking, with those files and the
+/// job: the job `$GITHUB_JOB` names, of the workflow `$GITHUB_WORKFLOW_REF` names, when it doesn't read
+/// workflow files itself (`workflow_readers`). A file whose two versions can't be compared stays.
+fn scope_workflow(changed: &[String], base: &str, head: &str, workflow_readers: &[String]) -> (Vec<String>, Vec<String>, String) {
+    let job = std::env::var("GITHUB_JOB").unwrap_or_default();
+    let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
+    let (mut scoped, mut scoped_out, mut scoped_job) = (changed.to_vec(), Vec::new(), String::new());
+    if job.is_empty() || workflow_readers.contains(&job) {
+        return (scoped, scoped_out, scoped_job);
+    }
+    let named = workflow_ref.split('@').next().unwrap_or_default();
+    for path in changed {
+        if !path.starts_with(".github/workflows/") || !named.ends_with(&format!("/{path}")) {
+            continue;
+        }
+        let (Some(old), Some(new)) = (git_show(base, path), git_show(head, path)) else {
+            continue;
+        };
+        if let Some(touched) = workflows::jobs_touched(&old, &new)
+            && !touched.contains(&job)
+        {
+            eprintln!("ci-verdict: {} changed outside job {}'s block and the blocks it needs: not its input", escaped(path), escaped(&job));
+            scoped_out.push(path.clone());
+            scoped_job.clone_from(&job);
+        }
+    }
+    if !scoped_out.is_empty() {
+        scoped.retain(|p| !scoped_out.contains(p));
+    }
+    (scoped, scoped_out, scoped_job)
+}
+
+/// The text of `path` in `rev`, or `None` when git can't give it (a workflow added or deleted).
+fn git_show(rev: &str, path: &str) -> Option<String> {
+    let out = Command::new("git").args(["show", &format!("{rev}:{path}")]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Reads a changed file under `root`, for a check's `contains` substrings: at most 1 MiB, a larger or
+/// unreadable file is `None`, a deleted (or never-there) one is `Some("")`, and without a work tree
+/// everything is `None`. A file a sparse checkout leaves out is absent but not deleted, so it is `None`.
+fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
+    move |path: &str| {
+        let root = root.as_ref()?;
+        let rel = Path::new(path);
+        if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return None;
+        }
+        // Only a regular file is read: opening a fifo or device in its place would block the check.
+        if let Ok(meta) = std::fs::metadata(root.join(rel))
+            && !meta.is_file()
+        {
+            return None;
+        }
+        match File::open(root.join(rel)) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                if Read::by_ref(&mut file).take(1_048_577).read_to_end(&mut bytes).is_err() || bytes.len() > 1_048_576 {
+                    return None;
+                }
+                String::from_utf8(bytes).ok()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent(root, path),
+            Err(_) => None,
+        }
+    }
+}
+
+/// A path that isn't on disk under `root`: `Some("")` when git knows it deleted, or never knew it, and
+/// `None` when git tracks it there -- a sparse checkout took it, which proves nothing about its contents.
+fn absent(root: &Path, path: &str) -> Option<String> {
+    let listed = |deleted: bool| {
+        let mut args = vec!["ls-files".to_owned()];
+        if deleted {
+            args.push("--deleted".to_owned());
+        }
+        args.push("-z".to_owned());
+        args.push("--".to_owned());
+        args.push(format!(":(literal){path}"));
+        let out = Command::new("git").arg("-C").arg(root).args(&args).output().ok()?;
+        if out.status.success() { Some(split_nul(&out.stdout)) } else { None }
+    };
+    if listed(true)?.iter().any(|p| p == path) {
+        return Some(String::new());
+    }
+    if listed(false)?.iter().any(|p| p == path) {
+        return None;
+    }
+    Some(String::new())
 }
 
 fn git(args: &[&str]) -> anyhow::Result<std::process::Output> {

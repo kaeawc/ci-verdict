@@ -8,14 +8,15 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/globs.rs`: all patterns as one automaton that counts its steps. No cache: a stranger's pattern could fill it.
 - `src/lib.rs`: the library, for programs that link it. Its input can come from strangers, so each cost has a limit in
   `src/plan.rs`, and `tests/library.rs` tries them.
-- `src/plan.rs`: the config and the plan for a list of changed paths. No git.
+- `src/plan.rs`: the config and the plan for a list of changed paths, and for what the changed files contain
+  (`contains`). No git.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument.
-- `src/workflows.rs`: whether a required check always reports, parsed as YAML. Pure: text in, problems out; what it
-  cannot read is an error.
+- `src/workflows.rs`: whether a required check always reports, parsed as YAML, and which jobs an edit to a workflow
+  touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an error.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
