@@ -9,6 +9,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
     inputs:
       job:
@@ -143,6 +144,9 @@ jobs:
             lock-rules
             release-plan
             repo-rules
+      # Dogfood the tool's own check that a required check always reports, using the pinned release.
+      - uses: ./
+      - run: ci-verdict workflows
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1

@@ -52,9 +52,8 @@ cargo fmt --check && cargo lint && cargo t
 CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`, actionlint,
 zizmor, shellcheck and typos. `ci` is the one check to require.
 
-`ci-verdict workflows` is not one of CI's gates yet: CI installs the pinned released binary, which has no `workflows`
-until the next release, and calling it from `ci.yml` follows that release. This repository's `ci.yml` also has no
-`merge_group` trigger yet, so the check would fail on it today.
+`ci-verdict workflows` runs in CI's `policy` job with the pinned release, so a workflow that could lose its required
+check fails CI; this is why this repository's `ci.yml` triggers on `merge_group`.
 
 ## Releasing
 
