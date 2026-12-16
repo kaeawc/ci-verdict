@@ -14,7 +14,7 @@ runs:
   steps:
     - run: '"$GITHUB_ACTION_PATH/../scripts/install.sh"'
       shell: bash
-    - run: '"$GITHUB_ACTION_PATH/../scripts/red-main.sh"'
+    - run: 'ci-verdict main --fetch "$GITHUB_RUN_ID" --workflow "$WORKFLOW"'
       shell: bash
       env:
         WORKFLOW: ${{ inputs.workflow }}
