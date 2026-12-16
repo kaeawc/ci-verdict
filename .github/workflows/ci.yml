@@ -192,7 +192,8 @@ jobs:
           sparse-checkout: |
             red-main
             scripts
-      - run: scripts/ci-result.sh
+      - uses: ./
+      - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
