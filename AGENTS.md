@@ -64,7 +64,9 @@ next version. Do it without asking once the version is ready and has proven its 
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes. The workflow runs the released
 release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
 
-`scripts/binary.txt` pins the release that `action.yml` and `red-main/action.yml` install. Raise it after a release.
+`binary.json` pins the release that `action.yml` and `red-main/action.yml` install. The Release workflow's
+`scripts/pin-binary.sh` (`scripts/pin.js`) makes the pinning commit with the new version and checksums, and the bump
+pull request copies it from the tag, so the pin moves with the release.
 
 ## Main is red
 

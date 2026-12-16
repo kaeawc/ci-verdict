@@ -1,4 +1,0 @@
-0.4.2
-d1fe591a64c9e08a7d7fda5cea3bebb591dfc9ef4dbb15f16f4d2e8238ebe3f7  x86_64-unknown-linux-musl
-b20bfc57798f7e8c6ffbadc713522fbbed360a6f68ea026fb624933af0479d64  aarch64-unknown-linux-musl
-1f01bab5c660d6ac32978822e4c664e913441f150ab783d9de489ae83a662057  aarch64-apple-darwin
