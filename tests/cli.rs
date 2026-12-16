@@ -1307,6 +1307,8 @@ case "$*" in
   cat "$dir/prs.json" ;;
 *"/actions/runs/"*"/jobs"*)
   if [ "$paginate" = 1 ]; then cat "$dir/jobs1" "$dir/jobs2"; else cat "$dir/jobs1"; fi ;;
+*"/actions/runs/123")
+  if [ -f "$dir/run.json" ]; then cat "$dir/run.json"; else echo "fake gh: unexpected $*" >&2; exit 1; fi ;;
 *"/actions/workflows/"*"/runs"*) cat "$dir/greens" ;;
 *"/actions/jobs/"*"/logs"*)
   id=""
@@ -1490,6 +1492,26 @@ fn main_fetch_warns_on_another_branch() {
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     assert_eq!(out, "::warning title=red-main::this is refs/pull/1/merge and not main, so there is no report\n");
     assert!(!world.fake.join("calls").exists(), "gh is not asked on another branch");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_defaults_the_workflow_to_the_runs_path() {
+    let world = fetch_world("fetch_run_workflow", &["111 rust\n"], "", false, &[("111", RED_LOG)]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    std::fs::write(world.fake.join("prs.json"), merged_prs_json(&world.ids, &["rust"])).expect("write");
+    std::fs::write(world.fake.join("run.json"), "{\"path\":\".github/workflows/bazel.yml\"}\n").expect("write");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains("gh workflow run bazel.yml -f job=rust"), "{out}");
+    let calls = std::fs::read_to_string(world.fake.join("calls")).expect("read");
+    assert!(calls.contains("actions/workflows/bazel.yml/runs"), "{calls}");
+    assert!(!calls.contains("actions/workflows/ci.yml/runs"), "{calls}");
 }
 
 #[cfg(unix)]

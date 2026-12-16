@@ -609,6 +609,10 @@ fn fetch_main(
             })
         })
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            // Outside Actions no GITHUB_WORKFLOW_REF names the running workflow; the run knows its own.
+            fetch::run(&repo, run).ok().and_then(|raw| raw.path.rsplit('/').next().map(str::to_owned)).filter(|name| !name.is_empty())
+        })
         .unwrap_or_else(|| "ci.yml".to_owned());
     let github_url = flag_or_env(github_url, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
 
