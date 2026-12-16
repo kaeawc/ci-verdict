@@ -2686,6 +2686,203 @@ fn gate_is_the_required_check_without_a_plan() {
     assert_eq!(gate_run(&world, &["gate", "--needs", "gone.json"], &[]).0, Some(2));
 }
 
+/// `kani` with neither `GITHUB_OUTPUT` nor `EVENT` from the environment leaking in.
+fn kani_run(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(args)
+        .current_dir(root)
+        .env_remove("GITHUB_OUTPUT")
+        .env_remove("EVENT")
+        .output()
+        .expect("run ci-verdict");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `kani --paths -` with this on stdin.
+fn kani_paths(root: &Path, stdin: &str) -> (Option<i32>, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(["kani", "--paths", "-"]).current_dir(root).env_remove("GITHUB_OUTPUT").env_remove("EVENT");
+    let pipe = std::process::Stdio::piped;
+    let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+    let _ = std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes());
+    let out = child.wait_with_output().expect("wait");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+const KANI_CONFIG: &str = "nothing = ['docs/**']\n[check.rust]\npaths = ['**/*.rs', '**/Cargo.toml', 'Cargo.lock']\n\
+    [check.kani]\nkani = true\npaths = ['ci/tools.txt', 'scripts/verify.sh', 'Cargo.lock']\n";
+
+/// A repo whose only harness crate is `proved`, unless `harness` is false.
+fn kani_repo(name: &str, harness: bool) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("crates/proved/src")).expect("mkdir");
+    std::fs::create_dir_all(root.join("apps/none/src")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let proved = if harness { "#[cfg(kani)] mod proofs {}\n" } else { "fn proved() {}\n" };
+    commit(
+        &root,
+        &[
+            ("ci-verdict.toml", Some(KANI_CONFIG)),
+            ("crates/proved/src/lib.rs", Some(proved)),
+            ("apps/none/src/main.rs", Some("fn main() {}\n")),
+        ],
+    );
+    root
+}
+
+#[test]
+fn kani_paths_classify_like_the_script() {
+    let root = kani_repo("kani_paths", true);
+    for (stdin, want) in [
+        ("crates/proved/src/lib.rs\n", "kani=proved\n"),
+        ("crates/proved/src/other.rs\n", "kani=proved\n"),
+        ("apps/none/src/main.rs\n", "kani=\n"),
+        ("ci/tools.txt\n", "kani=proved\n"),
+        ("scripts/verify.sh\n", "kani=proved\n"),
+        ("Cargo.lock\n", "kani=proved\n"),
+        ("crates/proved/Cargo.toml\n", "kani=\n"),
+        ("", "kani=\n"),
+    ] {
+        let (code, out, err) = kani_paths(&root, stdin);
+        assert_eq!((code, out.as_str(), err.as_str()), (Some(0), want, ""), "{stdin:?}");
+    }
+    // A second harness crate in `apps/`: a rule path yields both, crates first; a formal path only its crate.
+    commit(&root, &[("apps/two/src/lib.rs", Some("#[cfg(kani)] mod proofs {}\n"))]);
+    for (stdin, want) in [
+        ("ci/tools.txt\n", "kani=proved two\n"),
+        ("apps/two/src/lib.rs\n", "kani=two\n"),
+        ("apps/two/src/other.rs\ncrates/proved/src/other.rs\n", "kani=two proved\n"),
+        ("ci/tools.txt\ncrates/proved/src/lib.rs\n", "kani=proved two\n"),
+    ] {
+        let (code, out, err) = kani_paths(&root, stdin);
+        assert_eq!((code, out.as_str(), err.as_str()), (Some(0), want, ""), "{stdin:?}");
+    }
+    assert_eq!(kani_run(&root, &["kani", "--all"]), (Some(0), "kani=proved two\n".into(), String::new()));
+    // From a file, not stdin.
+    std::fs::write(root.join("list"), "ci/tools.txt\n").expect("write");
+    assert_eq!(kani_run(&root, &["kani", "--paths", "list"]).1, "kani=proved two\n");
+    // Discovery: a harness deep in a crate's `src/`, a crate with no `src/`, a duplicate name in
+    // `apps/`, and a non-UTF-8 file that holds nothing.
+    commit(&root, &[("crates/deep/src/sub/harness.rs", Some("#[cfg(kani)] mod h {}\n")), ("crates/nosrc/Cargo.toml", Some("[package]\n"))]);
+    commit(&root, &[("apps/proved/src/lib.rs", Some("#[cfg(kani)] mod proofs {}\n"))]);
+    std::fs::create_dir_all(root.join("crates/plain/src")).expect("mkdir");
+    std::fs::write(root.join("crates/plain/src/raw"), [0xff, b'#', b'[', b'c', b'f', b'g', b'(', b'k', b'a', b'n', b'i', b')', b']'])
+        .expect("write");
+    assert_eq!(kani_run(&root, &["kani", "--all"]).1, "kani=deep proved two\n");
+    assert_eq!(kani_paths(&root, "ci/tools.txt\n").1, "kani=deep proved two\n");
+    // `--paths` classifies its list whatever the event, as the script's `--stdin` mode does.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+    command.args(["kani", "--paths", "-", "--event", "pull_request"]).current_dir(&root).env_remove("GITHUB_OUTPUT").env_remove("EVENT");
+    let pipe = std::process::Stdio::piped;
+    let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+    let _ = std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"ci/tools.txt\n");
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()), (Some(0), "kani=deep proved two\n".into()));
+    assert_eq!(kani_paths(&root, "crates/plain/src/raw\n").1, "kani=\n");
+}
+
+#[test]
+fn kani_events_and_the_push_diff() {
+    let root = kani_repo("kani_events", true);
+    let at = |args: &[&str]| kani_run(&root, &[&["kani", "--base", "HEAD^1"], args].concat());
+    commit(&root, &[("crates/proved/src/lib.rs", Some("#[cfg(kani)] mod proofs {}\n// edit\n"))]);
+    for (event, want) in [
+        ("push", "kani=proved\n"),
+        ("pull_request", "kani=\n"),
+        ("merge_group", "kani=\n"),
+        ("workflow_dispatch", "kani=proved\n"),
+        ("repository_dispatch", "kani=proved\n"),
+        ("schedule", "kani=\n"),
+    ] {
+        assert_eq!(at(&["--event", event]).1, want, "{event}");
+    }
+    // No event at all is not a push, and `$EVENT` is the event when the flag is absent.
+    assert_eq!(at(&[]).1, "kani=\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(["kani", "--base", "HEAD^1"])
+        .current_dir(&root)
+        .env("EVENT", "push")
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .expect("run ci-verdict");
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()), (Some(0), "kani=proved\n".into()));
+    commit(&root, &[("apps/none/src/main.rs", Some("fn main() {}\n// edit\n"))]);
+    assert_eq!(at(&["--event", "push"]).1, "kani=\n", "no harness crate changed");
+    assert_eq!(at(&["--event", "workflow_dispatch"]).1, "kani=proved\n");
+    // A rename counts at its old path too.
+    commit(&root, &[("crates/proved/src/more.rs", Some("#[cfg(kani)] mod more {}\n"))]);
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir");
+    git(&root, &["mv", "crates/proved/src/lib.rs", "docs/moved.md"]);
+    git(&root, &["commit", "-qm", "moved"]);
+    assert_eq!(at(&["--event", "push"]).1, "kani=proved\n", "code moved out of a harness crate");
+    assert_eq!(at(&["--event", "pull_request"]).1, "kani=\n");
+}
+
+#[test]
+fn a_crate_gaining_its_first_harness_flips_the_stable_check() {
+    let root = kani_repo("kani_first", false);
+    commit(&root, &[("Cargo.lock", Some("lock v1\n"))]);
+    assert_eq!(kani_run(&root, &["kani", "--base", "HEAD^1", "--event", "push"]).1, "kani=\n");
+    assert_eq!(
+        ci_verdict_err(&root, &["plan", "--base", "HEAD^1", "--check", "kani"]),
+        (Some(0), "kani=false\n".into(), "ci-verdict: kani: Cargo.lock changed, but no crate has Kani harnesses\n".into())
+    );
+    commit(&root, &[("crates/proved/src/harness.rs", Some("#[cfg(kani)] mod h {}\n"))]);
+    commit(&root, &[("Cargo.lock", Some("lock v2\n"))]);
+    assert_eq!(kani_run(&root, &["kani", "--base", "HEAD^1", "--event", "push"]).1, "kani=proved\n");
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^1", "--check", "kani"]);
+    assert_eq!((code, out.as_str()), (Some(0), "kani=true\n"), "{err}");
+    assert!(err.contains("proved"), "{err}");
+}
+
+#[test]
+fn kani_appends_its_line_to_github_output() {
+    let root = kani_repo("kani_output", true);
+    let file = root.join("out");
+    std::fs::write(&file, "earlier=1").expect("write");
+    assert_eq!(ci_verdict_output(&root, &["kani", "--all"], &file), (Some(0), "kani=proved\n".into()));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), "earlier=1\nkani=proved\n");
+    let new = root.join("new-out");
+    assert_eq!(ci_verdict_output(&root, &["kani", "--all"], &new).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&new).expect("read"), "kani=proved\n");
+}
+
+#[test]
+fn kani_errors_are_exit_2() {
+    let root = kani_repo("kani_errors", true);
+    for args in [
+        vec!["kani", "--all", "--config", "no.toml"],
+        vec!["kani", "--paths", "no-such-file"],
+        vec!["kani"],
+        vec!["kani", "--base", "HEAD^1", "--all"],
+        vec!["kani", "--paths", "list", "--base", "HEAD^1"],
+    ] {
+        let (code, out, _) = kani_run(&root, &args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}");
+    }
+    std::fs::write(root.join("bad.toml"), "[check.kani]\nkani = true\ncrates = ['proved']\n").expect("write");
+    assert_eq!(kani_run(&root, &["kani", "--all", "--config", "bad.toml"]).0, Some(2));
+    // No work tree: a directory that isn't a repository.
+    let bare = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kani_no_tree");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    std::fs::write(bare.join("ci-verdict.toml"), KANI_CONFIG).expect("write");
+    // The temp dir sits inside this repository, so stop git's search at it: no work tree is found.
+    let out = Command::new(env!("CARGO_BIN_EXE_ci-verdict"))
+        .args(["kani", "--all"])
+        .current_dir(&bare)
+        .env("GIT_CEILING_DIRECTORIES", Path::new(env!("CARGO_TARGET_TMPDIR")))
+        .env_remove("GITHUB_OUTPUT")
+        .env_remove("EVENT")
+        .output()
+        .expect("run ci-verdict");
+    let (code, stdout, err) =
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("needs a work tree"), "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn explain_issue_bad_flags_are_exit_2_and_write_nothing() {

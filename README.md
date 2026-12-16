@@ -79,6 +79,34 @@ check runs there; the command reads the changed files (at most 1 MiB each — a 
 counts as maybe containing one, so the check runs, and a deleted file holds nothing). `contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
+A `kani` check is the stable name for the crates with Kani harnesses, so a crate gaining its first harness
+never loses its check:
+
+```toml
+[check.kani]
+kani = true
+paths = ["ci/tools.txt", "scripts/verify.sh", "Cargo.lock"]   # optional: changes that re-run every harness
+```
+
+At most one check may set `kani`, and not with `always`, `crates` or `contains`. `plan` finds the harness
+crates in the checkout — a crate under `crates/` or `apps/` with a `cfg(…kani…)` line under its `src/` —
+and runs the check for every one of them when a `paths` file changed, and only for its own crate when a
+file under that crate's `src/` changed. With no harness crates it is `false`. The library's `Config::plan`,
+which has no checkout, runs it whenever either rule could need it. `kani` covers no path beyond its `paths`,
+as `contains` does not.
+
+`kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
+
+```bash
+ci-verdict kani --base HEAD^1 --event push   # the crates the push's diff needs
+ci-verdict kani --paths list                 # classify these paths, whatever the event
+ci-verdict kani --all                        # every harness crate
+```
+
+The event is `--event`, else `$EVENT`: a pull request and the merge queue run none, a `*_dispatch` runs
+every harness crate, a push classifies its diff (a rename counts at its old path too), and anything else
+runs none.
+
 In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
 (`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
 it transitively `needs:`, is not its input, and the reason is said on stderr. If that was the only change,

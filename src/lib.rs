@@ -27,7 +27,9 @@
 //! takes more than 10 million steps. On an Apple M3 Max each of the two is at most
 //! about 40 ms of CPU (2026-12-13). Neither keeps a cache, so memory stays at tens of megabytes.
 //! A check's `contains` substrings and the `replay` entries count towards the config limits, and [`Config::plan_with_contents`]
-//! searches the text its `read` gives, so a caller reading files should bound what it gives.
+//! searches the text its `read` gives, so a caller reading files should bound what it gives. A `kani` check is judged by
+//! [`Config::plan_with_contents_and_kani`] from the harness crates a caller found; without them [`Config::plan`] runs it
+//! whenever a change could need a harness.
 //! Before parsing TOML, limit its size.
 //!
 //! [`Check::why`] holds a path from the change, cut if it is long. It can hold a newline or markup, so escape it before you
