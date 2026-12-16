@@ -5,6 +5,8 @@ Decides which CI checks a change needs, and whether they all passed.
 ## Map
 
 - `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.
+- `src/kani.rs`: which crates have Kani harnesses in a checkout (a `cfg(…kani…)` line under `crates/*/src`
+  or `apps/*/src`), and the line that says so. `src/main.rs` drives `kani` and `plan`'s `kani` check with it.
 - `src/globs.rs`: all patterns as one automaton that counts its steps. No cache: a stranger's pattern could fill it.
 - `src/lib.rs`: the library, for programs that link it. Its input can come from strangers, so each cost has a limit in
   `src/plan.rs`, and `tests/library.rs` tries them.

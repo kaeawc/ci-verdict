@@ -4,6 +4,7 @@ mod crates;
 mod explain;
 mod fetch;
 mod gate;
+mod kani;
 mod prs;
 mod red;
 mod workflows;
@@ -52,6 +53,28 @@ enum Cmd {
         /// Can be given more than once.
         #[arg(long, value_name = "NAME")]
         check: Vec<String>,
+    },
+    /// Print `kani=<crates>`: the crates whose Kani harnesses an event runs, and append it to `$GITHUB_OUTPUT`.
+    Kani {
+        /// The commit the change is compared with. Required unless `--paths` or `--all`.
+        #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
+        base: Option<String>,
+        /// Defaults to HEAD.
+        #[arg(long, conflicts_with = "all")]
+        head: Option<String>,
+        /// Classify these paths instead of a diff, ignoring the event: a file, or `-` for stdin, with one path a
+        /// line from the top of the repository.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "base", "head"])]
+        paths: Option<PathBuf>,
+        /// Every crate with Kani harnesses, without looking at a diff.
+        #[arg(long)]
+        all: bool,
+        /// The event. Defaults to `$EVENT`. A pull request, the merge queue and any other event run none; a
+        /// push classifies its diff; a `*_dispatch` runs every harness.
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long, default_value = "ci-verdict.toml")]
+        config: PathBuf,
     },
     /// Compare the plan with what the jobs did, and print a summary.
     Result {
@@ -248,6 +271,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
+                // A `kani` check is judged against the harnesses in the checkout; without one nothing is scanned.
+                let harness = if config.has_kani() { Some(kani::harness_crates(&kani_top()?)?) } else { None };
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
@@ -281,7 +306,10 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let read = file_reader(work_tree().ok().flatten());
                 let plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
-                    None => config.plan_with_contents(changed, &read),
+                    None => match &harness {
+                        Some(crates) => config.plan_with_contents_and_kani(changed, &read, crates),
+                        None => config.plan_with_contents(changed, &read),
+                    },
                 };
                 if each {
                     ensure!(!changed.is_empty(), "--each: no changed files");
@@ -306,6 +334,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Kani { base, head, paths, all, event, config } => kani_cmd(base, head, paths, all, event, config),
         Cmd::Result { plan, needs } => {
             let plan: Plan = read_json(&plan)?;
             let verdict = ci_verdict::judge(&plan, &read_json(&needs)?);
@@ -1650,16 +1679,72 @@ fn print_checks(plan: &Plan, names: &[String]) -> anyhow::Result<()> {
         lines += &format!("{name}={}\n", c.run);
         reasons += &format!("ci-verdict: {name}: {}\n", escaped(&c.why));
     }
-    if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
-        // What an earlier command left without a newline would swallow the answer.
-        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
-        let text = if open_line { format!("\n{lines}") } else { lines.clone() };
-        let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
-        out.and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("append to {}", Path::new(&file).display()))?;
-    }
+    append_output(&lines)?;
     print!("{lines}");
     eprint!("{reasons}");
     Ok(())
+}
+
+/// Appends `lines` to the file `$GITHUB_OUTPUT` names, when it names one.
+fn append_output(lines: &str) -> anyhow::Result<()> {
+    if let Some(file) = std::env::var_os("GITHUB_OUTPUT").filter(|f| !f.is_empty()) {
+        // What an earlier command left without a newline would swallow the answer.
+        let open_line = std::fs::read(&file).is_ok_and(|b| b.last().is_some_and(|last| *last != b'\n'));
+        let text = if open_line { format!("\n{lines}") } else { lines.to_owned() };
+        let out = std::fs::OpenOptions::new().append(true).create(true).open(&file);
+        out.and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("append to {}", Path::new(&file).display()))?;
+    }
+    Ok(())
+}
+
+/// `kani`: the harness crates the event runs, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`.
+/// A pull request and the merge queue run none, a dispatch runs every harness, and a push classifies its diff;
+/// `--paths` classifies its list whatever the event.
+fn kani_cmd(
+    base: Option<String>,
+    head: Option<String>,
+    paths: Option<PathBuf>,
+    all: bool,
+    event: Option<String>,
+    config: PathBuf,
+) -> anyhow::Result<ExitCode> {
+    let text = std::fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
+    let settings = Settings::parse(&text).with_context(|| format!("{}", config.display()))?;
+    let mut crates = Crates { config: &config, head: head.as_deref(), read: None };
+    let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
+    let config = Config::with_crates(settings, find).with_context(|| format!("{}", config.display()))?;
+    // The work tree is needed whatever the event; the scan of harness crates only when the event can run one.
+    let top = kani_top()?;
+    let selected = if all {
+        kani::harness_crates(&top)?
+    } else if let Some(list) = &paths {
+        let harness = kani::harness_crates(&top)?;
+        config.kani_crates(&listed(list)?, &harness)
+    } else {
+        let event = flag_or_env(event, "EVENT").unwrap_or_default();
+        if event == "pull_request" || event == "merge_group" {
+            Vec::new()
+        } else if event.ends_with("_dispatch") {
+            kani::harness_crates(&top)?
+        } else if event == "push" {
+            let Some(base) = &base else {
+                anyhow::bail!("give --base, --paths or --all");
+            };
+            let harness = kani::harness_crates(&top)?;
+            config.kani_crates(&changed(base, head.as_deref().unwrap_or("HEAD"), &[])?, &harness)
+        } else {
+            Vec::new()
+        }
+    };
+    let line = format!("kani={}\n", selected.join(" "));
+    append_output(&line)?;
+    print!("{line}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The top of the work tree, where the harness crates live.
+fn kani_top() -> anyhow::Result<PathBuf> {
+    work_tree().ok().flatten().context("`kani` needs a work tree")
 }
 
 /// Whether GitHub takes `name` as the name of a step's output.
